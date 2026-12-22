@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::{home_window, main_windows, new_group_id, new_tab_id, pinned_members};
 use crate::adapters::{CycleContext, PROFILE_OPEN_TABS};
-use crate::profile_scope;
+use crate::{profile_scope, tab_lists};
 
 pub const OPEN_TABS: &str = "otab:";
 pub const OPEN_TAB: &str = "otab:t:";
@@ -320,21 +320,6 @@ fn switched_later(state: &ScopeState, on: bool, flag: Option<&str>) -> bool {
     })
 }
 
-pub fn cleaned_up_here(s: &BrowserState, profile: &ProfileId) -> HashSet<String> {
-    s.closed
-        .cleaned_tabs
-        .iter()
-        .filter(|c| c.tab.profile_id == *profile)
-        .filter_map(cleaned_key)
-        .collect()
-}
-
-fn cleaned_key(c: &ardia_state::closed::ClosedTab) -> Option<String> {
-    c.pin_key
-        .clone()
-        .or_else(|| c.tab_id.as_ref().map(|id| id.as_str().to_owned()))
-}
-
 fn orphans(
     s: &BrowserState,
     profile: &ProfileId,
@@ -361,6 +346,21 @@ fn adopt_matching_tabs(
 ) {
     cx.host
         .update_state(|s| (adopted_tabs(s, profile, state, missing), ()));
+}
+
+fn joinable_orphans(
+    cx: &CycleContext,
+    s: &BrowserState,
+    profile: &ProfileId,
+    state: &ScopeState,
+    closed: &HashSet<String>,
+    now: i64,
+) -> Vec<(String, OpenTabValue)> {
+    let mut missing = orphans(s, profile, state, closed);
+    let keys = missing.iter().map(|(key, _)| key.as_str());
+    let old = tab_lists::too_old_to_join(cx, profile, now, keys);
+    missing.retain(|(key, _)| !old.contains(key));
+    missing
 }
 
 fn adopted_tabs(
@@ -412,8 +412,9 @@ fn adopted_tabs(
     Some(next)
 }
 
-pub fn prepare(cx: &CycleContext, profile: &ProfileId, state: &mut ScopeState) {
+pub fn prepare(cx: &CycleContext, profile: &ProfileId, state: &mut ScopeState, now: i64) {
     let mode = mode(cx, profile);
+    tab_lists::settle(cx, profile, state, mode == Mode::On, now);
     let closed = closes(cx, profile);
     if mode != Mode::On && !closed.is_empty() {
         settle_closes(cx, profile, &closed);
@@ -467,17 +468,20 @@ pub fn prepare(cx: &CycleContext, profile: &ProfileId, state: &mut ScopeState) {
                 return;
             }
             let closed: HashSet<String> = closes(cx, profile).into_iter().collect();
-            let missing = orphans(&s, profile, state, &closed);
+            let missing = joinable_orphans(cx, &s, profile, state, &closed, now);
             if missing.is_empty() {
                 return;
             }
             adopt_matching_tabs(cx, profile, state, &missing);
             let after = cx.host.state();
             let mut away = closed;
-            away.extend(cleaned_up_here(&after, profile));
-            let keys: Vec<String> = orphans(&after, profile, state, &away)
-                .into_iter()
-                .map(|(k, _)| format!("{OPEN_TAB}{k}"))
+            away.extend(tab_lists::recently_cleaned(&after, profile));
+            let missing = orphans(&after, profile, state, &away);
+            let missing = missing.iter().map(|(k, _)| k.as_str());
+            let kept_away = tab_lists::kept_away(cx, profile, missing.clone());
+            let keys: Vec<String> = missing
+                .filter(|k| !kept_away.contains(*k))
+                .map(|k| format!("{OPEN_TAB}{k}"))
                 .collect();
             if keys.is_empty() {
                 return;
@@ -858,7 +862,9 @@ impl Adapter for OpenTabsAdapter {
                 let closed: HashSet<String> = closes(&self.cx, &self.profile).into_iter().collect();
                 if super::claims::joining(records.state()) {
                     let s = self.cx.host.state();
-                    let missing = orphans(&s, &self.profile, records.state(), &closed);
+                    let (cx, state) = (&self.cx, records.state());
+                    let missing =
+                        joinable_orphans(cx, &s, &self.profile, state, &closed, records.now);
                     if !missing.is_empty() {
                         adopt_matching_tabs(&self.cx, &self.profile, records.state(), &missing);
                     }
@@ -906,7 +912,7 @@ pub fn open_tabs_state(
     seen: &mut HashMap<String, String>,
 ) -> Option<(BrowserState, Vec<TabId>)> {
     let home = home_window(s, profile)?;
-    let cleaned_up = cleaned_up_here(s, profile);
+    let cleaned_up = tab_lists::recently_cleaned(s, profile);
     let mut tab_values: IndexMap<String, OpenTabValue> = IndexMap::new();
     let mut group_values: IndexMap<String, OpenGroupValue> = IndexMap::new();
     for (k, v) in visible {
@@ -1000,7 +1006,9 @@ fn apply_open_tabs(
     let seen = with_pages(cx, profile, |pages| pages.seen.clone());
     let settled = cx.host.update_state(|s| {
         let mut seen = seen.clone();
-        match open_tabs_state(s, profile, visible, changed, closed, now, &mut seen) {
+        let changed_tabs = changed.iter().filter_map(|k| k.strip_prefix(OPEN_TAB));
+        let closed = closed | &tab_lists::kept_away(cx, profile, changed_tabs);
+        match open_tabs_state(s, profile, visible, changed, &closed, now, &mut seen) {
             Some((next, gone)) => {
                 let edited = *next.tabs != *s.tabs
                     || *next.windows != *s.windows
@@ -1263,21 +1271,8 @@ pub fn closed_open_tabs(
 }
 
 fn newly_cleaned_up(prev: &BrowserState, next: &BrowserState) -> HashSet<(ProfileId, String)> {
-    if Arc::ptr_eq(&prev.closed, &next.closed) {
-        return HashSet::new();
-    }
-    let before: HashSet<&str> = prev
-        .closed
-        .cleaned_tabs
-        .iter()
-        .map(|c| c.id.as_str())
-        .collect();
-    next.closed
-        .cleaned_tabs
-        .iter()
-        .filter(|c| !before.contains(c.id.as_str()))
-        .filter_map(|c| Some((c.tab.profile_id.clone(), cleaned_key(c)?)))
-        .collect()
+    let added = tab_lists::added(prev, next).into_iter();
+    added.map(|(profile, key, _)| (profile, key)).collect()
 }
 
 #[cfg(test)]

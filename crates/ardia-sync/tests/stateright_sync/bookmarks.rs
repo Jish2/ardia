@@ -56,6 +56,7 @@ pub(super) fn run<T>(
         view: CycleView::live(&host),
         host,
         doc: Default::default(),
+        away: Default::default(),
         device_id: device.into(),
         device_name: device.into(),
         app_records: Default::default(),

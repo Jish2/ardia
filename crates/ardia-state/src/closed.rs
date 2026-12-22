@@ -6,6 +6,8 @@ use crate::splits::{SplitSlot, SplitView};
 use crate::tabs::TabSnapshot;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+mod away;
+pub use away::CleanedUp;
 mod whole_closes;
 
 pub const MAX_CLOSED_TABS: usize = 50;
@@ -482,6 +484,7 @@ pub struct ClosedLists {
     pub deleted_groups: Vec<ClosedGroup>,
     pub cleaned_tabs: Vec<ClosedTab>,
     pub private_cleaned: indexmap::IndexMap<WindowId, Vec<ClosedTab>>,
+    pub away_since_load: Vec<CleanedUp>,
 }
 
 impl ClosedLists {
@@ -576,16 +579,6 @@ impl ClosedLists {
         self.groups.push(entry);
         let over = self.groups.len().saturating_sub(MAX_CLOSED_GROUPS);
         self.groups.drain(..over);
-    }
-
-    pub fn purge_week_old(&mut self, now: Millis) {
-        self.deleted_groups
-            .retain(|c| now - c.closed_at < PURGED_AFTER_MS);
-        self.cleaned_tabs
-            .retain(|c| now - c.closed_at < PURGED_AFTER_MS);
-        for list in self.private_cleaned.values_mut() {
-            list.retain(|c| now - c.closed_at < PURGED_AFTER_MS);
-        }
     }
 
     pub fn newest(&self, accepts: impl Fn(&ClosedEntry<'_>) -> bool) -> Option<ClosedEntry<'_>> {

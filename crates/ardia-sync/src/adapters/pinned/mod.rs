@@ -486,7 +486,7 @@ fn until_joined(
     })
 }
 
-pub fn prepare_scope(cx: &CycleContext, profile: &ProfileId, state: &mut ScopeState) {
-    open_tabs::prepare(cx, profile, state);
+pub fn prepare_scope(cx: &CycleContext, profile: &ProfileId, state: &mut ScopeState, now: i64) {
+    open_tabs::prepare(cx, profile, state, now);
     keep_folds(cx, profile, state);
 }

@@ -146,6 +146,7 @@ pub struct CycleContext {
     pub host: SyncHost,
     pub view: Arc<CycleView>,
     pub doc: Arc<Mutex<SyncDoc>>,
+    pub away: Arc<crate::tabs_away::TabsAway>,
     pub device_id: String,
     pub device_name: String,
     pub app_records: Arc<IndexMap<String, SyncRecord>>,

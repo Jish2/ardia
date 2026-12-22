@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use ardia_state::ProfileId;
+use ardia_state::{ProfileId, actions::Topics};
 pub use ardia_sync::choices::{ChoiceAck, SyncChoice};
 use ardia_sync::choices::{WriteChoices, write_choices_each};
 use ardia_ui::host_data::{HostTopics, SyncDevice, SyncFolderState, SyncStatus, SyncedProfile};
@@ -476,7 +476,6 @@ pub fn shared_folders(coordinator: &AppCoordinator) -> Option<Arc<SharedFolders>
 }
 
 fn watch_store(coordinator: &AppCoordinator, engine: &Arc<SyncEngine>) {
-    use ardia_state::actions::Topics;
     let previous = parking_lot::Mutex::new(
         coordinator
             .store
@@ -499,6 +498,10 @@ fn watch_store(coordinator: &AppCoordinator, engine: &Arc<SyncEngine>) {
                 let next = update.state.tab_diff_snapshot();
                 let prev = std::mem::replace(&mut *previous.lock(), next);
                 engine.note_pin_choices(&prev, &update.state);
+                engine.note_cleaned_tabs(&prev, &update.state);
+                if update.changes.topics.intersects(Topics::PROFILES) {
+                    engine.note_deleted_profiles();
+                }
                 if !engine.enabled() {
                     return;
                 }
@@ -516,6 +519,7 @@ fn watch_store(coordinator: &AppCoordinator, engine: &Arc<SyncEngine>) {
                 }
             });
     std::mem::forget(subscription);
+    engine.drop_open_cleaned_tabs();
 }
 
 pub fn status(coordinator: &AppCoordinator) -> SyncStatus {
@@ -743,6 +747,134 @@ mod deferred_choice_tests {
         assert_eq!(watched.as_deref(), folder.path().to_str());
         watch.wait_for_end();
         assert!(watch.watched().is_none());
+    }
+
+    struct CleanedTab {
+        store: Arc<ardia_state::BrowserStore>,
+        engine: Arc<SyncEngine>,
+        app: Arc<AppCoordinator>,
+        window: ardia_state::WindowId,
+        tab: ardia_state::TabId,
+        _data: tempfile::TempDir,
+        _scope: crate::control_scope::Entered,
+    }
+
+    impl CleanedTab {
+        fn with_sync_off(name: &str) -> CleanedTab {
+            use ardia_state::{Action, NewTab};
+
+            let _scope = crate::control_scope::ControlScope::isolated();
+            let data = tempfile::tempdir().unwrap();
+            let ids = IdGen::with_launch(name);
+            let store = Arc::new(crate::test_fixtures::fresh_store(ids));
+            let engine = SyncEngine::with_parts(
+                data.path(),
+                true,
+                store.clone(),
+                None,
+                Box::new(FileKeyStore::new(data.path())),
+                Arc::new(ardia_sync::vault::PlainFolders),
+                name.into(),
+                Default::default(),
+            );
+            engine.prepare();
+            let app = AppCoordinator::new(
+                store.clone(),
+                Arc::new(ardia_engine::MockBrowserEngine::started()),
+                crate::CoordinatorConfig::default(),
+            );
+            let open = Action::OpenWindow {
+                kind: ardia_state::windows::WindowKind::Main,
+                profile: None,
+                url: Some("https://home.test/".into()),
+                frame: None,
+            };
+            let window = store.dispatch(open).unwrap().window.unwrap();
+            let tab = NewTab {
+                url: Some("https://cleaned.test/".into()),
+                background: true,
+                ..NewTab::default()
+            };
+            let into = window.clone();
+            let opened = store.dispatch(Action::NewTab { window: into, tab });
+            let tab = opened.unwrap().tab.unwrap();
+            let profile = store.snapshot().tabs[&tab].profile_id.clone();
+            let tabs = vec![tab.clone()];
+            store.dispatch(Action::CleanUpTabs { tabs }).unwrap();
+            engine.tabs_away().cleaned([(profile, tab.to_string(), 7)]);
+            assert!(!engine.enabled());
+            CleanedTab {
+                _scope,
+                _data: data,
+                store,
+                engine,
+                app,
+                window,
+                tab,
+            }
+        }
+
+        fn restore(&self) {
+            let id = self.store.snapshot().closed.cleaned_tabs[0].id.clone();
+            let restore = ardia_state::Action::RestoreClosed { id, window: None };
+            self.store.dispatch(restore).unwrap();
+        }
+
+        fn listed(&self) -> bool {
+            let profile = ProfileId::default_profile();
+            let listed = self.engine.tabs_away().with(|list| {
+                let times = list.times(&profile);
+                times.is_some_and(|times| times.contains_key(self.tab.as_str()))
+            });
+            listed.unwrap()
+        }
+    }
+
+    #[test]
+    fn the_store_watcher_hears_an_undo_while_sync_is_off() {
+        let cleaned = CleanedTab::with_sync_off("undo-off");
+        watch_store(&cleaned.app, &cleaned.engine);
+        assert!(cleaned.listed());
+        cleaned.restore();
+        assert!(!cleaned.listed(), "Undo counts while sync is off");
+    }
+
+    #[test]
+    fn the_store_watcher_drops_a_deleted_profiles_list_while_sync_is_off() {
+        let cleaned = CleanedTab::with_sync_off("deleted-off");
+        let create = ardia_state::Action::CreateProfile {
+            name: "Work".into(),
+            color: None,
+            icon: None,
+        };
+        let work = cleaned.store.dispatch(create).unwrap().profile.unwrap();
+        let away = cleaned.engine.tabs_away();
+        away.cleaned([(work.clone(), "work-tab".into(), 7)]);
+        assert!(away.save());
+        watch_store(&cleaned.app, &cleaned.engine);
+        cleaned.engine.start_loop();
+        let delete = ardia_state::Action::DeleteProfile { profile: work };
+        cleaned.store.dispatch(delete).unwrap();
+        let file = cleaned._data.path().join(ardia_sync::tabs_away::FILE);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while std::fs::read_to_string(&file).unwrap().contains("work-tab") {
+            assert!(std::time::Instant::now() < deadline, "it was never dropped");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(cleaned.listed(), "the other profile keeps its list");
+    }
+
+    #[test]
+    fn the_store_watcher_takes_a_tab_restored_before_it_started_off_the_list() {
+        let cleaned = CleanedTab::with_sync_off("restored-early");
+        cleaned.restore();
+        assert!(cleaned.listed(), "nobody was listening yet");
+        watch_store(&cleaned.app, &cleaned.engine);
+        assert!(!cleaned.listed(), "its tab is open");
+        let window = cleaned.window.clone();
+        let close = ardia_state::Action::CloseWindow { window };
+        cleaned.store.dispatch(close).unwrap();
+        assert!(!cleaned.listed(), "closing the window doesn't list it");
     }
 
     #[test]

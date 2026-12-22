@@ -244,6 +244,7 @@ pub mod fake {
                 device_id: Some(device.to_owned()),
                 ..SyncDoc::default()
             })),
+            away: Default::default(),
             device_id: device.to_owned(),
             device_name: "Mac".into(),
             app_records: Arc::new(IndexMap::new()),

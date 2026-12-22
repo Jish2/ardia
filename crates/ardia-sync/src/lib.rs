@@ -21,6 +21,8 @@ pub mod session_marks;
 mod setting_edits;
 pub mod store;
 pub mod summary;
+pub mod tab_lists;
+pub mod tabs_away;
 pub mod telemetry_events;
 pub mod vault;
 mod vault_cloud;
@@ -119,6 +121,7 @@ pub type StatusSink = Arc<dyn Fn(&SyncEngine) + Send + Sync>;
 pub struct SyncEngine {
     inner: Mutex<Inner>,
     doc: Arc<Mutex<SyncDoc>>,
+    away: Arc<tabs_away::TabsAway>,
     keys: Arc<KeyState>,
     key_store: Arc<dyn KeyStore>,
     fs: Arc<dyn Durable>,
@@ -426,6 +429,7 @@ impl SyncEngine {
                 status,
             }),
             doc,
+            away: Arc::new(tabs_away::TabsAway::in_folder(data_dir)),
             keys,
             key_store,
             fs,
@@ -724,6 +728,7 @@ impl SyncEngine {
             return;
         }
         if enabled && let Some(device) = device {
+            self.remember_cleaned_so_far();
             let unlocked = self.unlock(&device);
             self.inner.lock().writer.run_launch_effects();
             if unlocked {
@@ -742,7 +747,7 @@ impl SyncEngine {
         } else {
             self.inner.lock().writer.run_launch_effects();
             let retired = self.host.state().sync_retired();
-            if !retired.is_empty() {
+            if !retired.is_empty() && self.save_without_deleted_profiles() {
                 self.host
                     .post_action(ardia_state::actions::Action::ForgetSyncRetired {
                         profiles: retired,
@@ -813,6 +818,7 @@ impl SyncEngine {
                 }
             }
         }
+        settled &= self.away.close_by(deadline);
         ardia_state::settled::Settled::of(settled, committed)
     }
 
@@ -1205,6 +1211,7 @@ impl SyncEngine {
     }
 
     fn cycle(&self, retiring: bool, force_passwords: bool) {
+        self.save_without_deleted_profiles();
         if !retiring && self.stopping.load(Ordering::Acquire) {
             return;
         }
@@ -1635,6 +1642,7 @@ impl SyncEngine {
             host: self.host.clone(),
             view,
             doc: inner.doc.clone(),
+            away: self.away.clone(),
             device_id: device.to_owned(),
             device_name: self.device_name.clone(),
             app_records: Arc::new(
@@ -1872,7 +1880,8 @@ impl SyncEngine {
             let mut prepared = None;
             if !retire && let Some(state) = inner.scopes.get_mut(&scope) {
                 state.track_touched();
-                adapters::pinned::prepare_scope(&cx, &profile, state);
+                adapters::pinned::prepare_scope(&cx, &profile, state, now_ms());
+                self.away.save();
                 prepared = Some(state.take_touched());
                 view.refresh();
             }

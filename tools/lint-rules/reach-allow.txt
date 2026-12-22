@@ -325,6 +325,7 @@ crates/ardia-sync/src/store/writer.rs::read_frames from read_doc_once present+re
 crates/ardia-sync/src/store/writer.rs::read_snapshot from open read_up_to opens, migrates and saves the sync store when a choice can't wait for the sync engine: while quitting, or when its thread can't start (#13501)
 crates/ardia-sync/src/store/writer.rs::read_snapshot from read_doc_once read_up_to at quit, saves sync's state; the deadline doesn't cover the disk flush (#13501)
 crates/ardia-sync/src/store/writer.rs::sweep_legacy from compact list+remove_dir_all opens, migrates and saves the sync store when a choice can't wait for the sync engine: while quitting, or when its thread can't start (#13501)
+crates/ardia-sync/src/tabs_away.rs::List::write from TabsAway::write replace_durably at quit, saves the list of cleaned tabs after sync's state, only if it changed and time is left; the deadline doesn't cover the disk flush (#14016)
 crates/ardia-sync/src/vault_cloud/windows.rs::new from ubiquity hydrate_cloud_placeholder opens, migrates and saves the sync store when a choice can't wait for the sync engine: while quitting, or when its thread can't start (#13501)
 crates/ardia-telemetry/src/client.rs::ask_by from persist_by recv_timeout at quit, waits for the usage worker for at most 1 s, room in the queue included
 crates/ardia-telemetry/src/client.rs::ask_by from shutdown_by recv_timeout at quit, waits for the usage worker for at most 3 s, room in the queue included

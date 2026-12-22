@@ -372,7 +372,7 @@ pub fn session_from_doc(mut doc: Map<String, Value>, options: LoadOptions) -> (S
             ClosedTab::row_is_valid,
             &mut dropped,
         ),
-        private_cleaned: IndexMap::new(),
+        ..ClosedLists::default()
     };
     let parked_raw = object(&mut doc, "parkedPins");
     let parked_listed = parked_raw.len();

@@ -412,6 +412,7 @@ impl Peer {
             device_id: self.device.into(),
             device_name: self.device.into(),
             doc: Arc::new(Mutex::new(self.doc.clone())),
+            away: Default::default(),
             app_records: Arc::new(self.app.records.clone()),
             memory,
             details: Default::default(),
@@ -460,7 +461,7 @@ impl Peer {
             );
             cx.view.refresh();
         }
-        pinned::prepare_scope(&cx, &profile(), &mut self.data);
+        pinned::prepare_scope(&cx, &profile(), &mut self.data, NOW);
         run(
             PROFILE,
             &mut self.data,
