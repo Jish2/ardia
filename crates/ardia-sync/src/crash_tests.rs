@@ -32,6 +32,7 @@ pub struct FaultFs {
     pub failing: AtomicBool,
     pub failing_dirs: AtomicBool,
     pub failing_current_flush: AtomicBool,
+    pub before_writing: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     renamed: parking_lot::Mutex<Option<PathBuf>>,
 }
 
@@ -41,6 +42,10 @@ impl FaultFs {
     }
 
     fn writing(&self) -> io::Result<()> {
+        let before = self.before_writing.lock().clone();
+        if let Some(before) = before {
+            before();
+        }
         if self.failing.load(Ordering::Acquire) {
             return Err(io::Error::other("the disk refused this write"));
         }
@@ -321,7 +326,7 @@ fn head_of(engine: &SyncEngine) -> store::Head {
     engine.inner.lock().writer.head().expect("store open")
 }
 
-fn copy_tree(from: &Path, to: &Path) {
+pub fn copy_tree(from: &Path, to: &Path) {
     if to.exists() {
         fs::remove_dir_all(to).unwrap();
     }
