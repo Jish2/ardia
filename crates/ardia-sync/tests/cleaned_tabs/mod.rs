@@ -1,6 +1,7 @@
 mod live_folder;
 mod orders;
 mod restart;
+mod start_fresh;
 mod stays_gone;
 mod windows;
 
@@ -350,6 +351,19 @@ impl Device {
     fn has_live_record(&self, key: &str) -> bool {
         let record = self.scope.records.get(&format!("{OPEN_TAB}{key}"));
         record.is_some_and(|r| !r.v.is_null())
+    }
+
+    fn start_fresh(&mut self) {
+        self.act(Action::UpdateSettings {
+            patch: SettingsPatch::new().set("restoreSession", false),
+            from_sync: false,
+        });
+        self.relaunch();
+        self.act(Action::UpdateSettings {
+            patch: SettingsPatch::new().set("restoreSession", true),
+            from_sync: false,
+        });
+        self.open_window();
     }
 
     fn relaunch(&mut self) {

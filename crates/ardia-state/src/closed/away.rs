@@ -30,4 +30,8 @@ impl ClosedLists {
             list.retain(|c| young(c.closed_at));
         }
     }
+
+    pub fn keep_away(&mut self, left_out: Vec<CleanedUp>) {
+        self.away_since_load.extend(left_out);
+    }
 }

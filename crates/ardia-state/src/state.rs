@@ -1,6 +1,6 @@
 use crate::air_traffic::{AirTrafficConfig, LinkSource, OpenAs, RoutedBy};
 use crate::bookmarks::BookmarkTree;
-use crate::closed::{ClearedTabs, ClosedEntry, ClosedLists, ParkedPins};
+use crate::closed::{CleanedUp, ClearedTabs, ClosedEntry, ClosedLists, ParkedPins};
 use crate::downloads::DownloadList;
 use crate::groups::{self, Groups, TabGroup};
 use crate::history::History;
@@ -498,6 +498,7 @@ impl BrowserState {
             .filter(|w| w.kind == WindowKind::Main)
             .cloned()
             .collect();
+        let left_out = self.unpinned_pages_of(&main_windows, now);
         let mut tx = crate::actions::Tx::new(&mut self, now, &ids);
         for w in &main_windows {
             tx.park_pins_for_launch(w);
@@ -505,8 +506,21 @@ impl BrowserState {
         for w in windows {
             tx.close_window(&w, false);
         }
-        Arc::make_mut(&mut self.closed).forget_launch_hints();
+        let closed = Arc::make_mut(&mut self.closed);
+        closed.forget_launch_hints();
+        closed.keep_away(left_out);
         self
+    }
+
+    fn unpinned_pages_of(&self, windows: &[Arc<BrowserWindow>], at: Millis) -> Vec<CleanedUp> {
+        windows
+            .iter()
+            .flat_map(|w| &w.tab_ids)
+            .filter_map(|id| self.tabs.get(id))
+            .filter(|t| t.pin.is_none() && t.live_item.is_none())
+            .filter(|t| ardia_browsing_core::url::is_syncable_url(&t.url))
+            .map(|t| (t.profile_id.clone(), t.pin_key().to_owned(), at))
+            .collect()
     }
 
     pub fn tab(&self, id: &str) -> Option<&Arc<Tab>> {
