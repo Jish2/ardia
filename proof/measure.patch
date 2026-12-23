@@ -1,0 +1,217 @@
+diff --git a/crates/ardia-app/src/control_ops/devtools.rs b/crates/ardia-app/src/control_ops/devtools.rs
+index 5a0df3b555f..a8d98df0ac8 100644
+--- a/crates/ardia-app/src/control_ops/devtools.rs
++++ b/crates/ardia-app/src/control_ops/devtools.rs
+@@ -759,6 +759,124 @@ pub fn reconcile(c: &AppCoordinator) {
+     }
+ }
+ 
++pub struct SendTimed(String, std::time::Instant);
++
++impl SendTimed {
++    pub fn new(method: &str) -> Self {
++        Self(method.to_owned(), std::time::Instant::now())
++    }
++}
++
++impl Drop for SendTimed {
++    fn drop(&mut self) {
++        if self.0.starts_with("Tracing.") {
++            let ms = self.1.elapsed().as_millis() as u64;
++            proof(&json!({ "send": { "method": self.0, "ms": ms } }));
++        }
++    }
++}
++
++#[derive(Clone, Copy, Default)]
++struct MainWatch {
++    on: bool,
++    routed: u64,
++    route_us: u64,
++    longest_route_us: u64,
++    absorb_us: u64,
++    longest_absorb_us: u64,
++    spawn_us: u64,
++    longest_spawn_us: u64,
++    most_held: usize,
++    longest_wait_us: u64,
++    waits_us: u64,
++}
++
++static MAIN: parking_lot::Mutex<Option<MainWatch>> = parking_lot::Mutex::new(None);
++
++pub fn timed_route(payload: &Value) {
++    let started = std::time::Instant::now();
++    route(payload);
++    let us = started.elapsed().as_micros() as u64;
++    let session = payload.get("session").and_then(Value::as_i64).unwrap_or(-1);
++    let held = with_inspecting(|book| book.get(&session).map_or(0, |watched| watched.events.len()));
++    let mut main = MAIN.lock();
++    let main = main.get_or_insert_default();
++    main.most_held = main.most_held.max(held);
++    main.routed += 1;
++    main.route_us += us;
++    main.longest_route_us = main.longest_route_us.max(us);
++}
++
++pub struct AbsorbTimed(std::time::Instant);
++
++impl AbsorbTimed {
++    pub fn new() -> Self {
++        Self(std::time::Instant::now())
++    }
++}
++
++impl Drop for AbsorbTimed {
++    fn drop(&mut self) {
++        let us = self.0.elapsed().as_micros() as u64;
++        let mut main = MAIN.lock();
++        let main = main.get_or_insert_default();
++        main.absorb_us += us;
++        main.longest_absorb_us = main.longest_absorb_us.max(us);
++    }
++}
++
++pub fn watch_main(c: &AppCoordinator) {
++    const STEP: std::time::Duration = std::time::Duration::from_millis(20);
++    *MAIN.lock() = Some(MainWatch {
++        on: true,
++        ..MainWatch::default()
++    });
++    c.spawn(async {
++        while MAIN.lock().is_some_and(|main| main.on) {
++            let started = std::time::Instant::now();
++            let _ = super::targets::timer(STEP).await;
++            let late = started.elapsed().saturating_sub(STEP).as_micros() as u64;
++            let mut main = MAIN.lock();
++            let main = main.get_or_insert_default();
++            main.longest_wait_us = main.longest_wait_us.max(late);
++            main.waits_us += late;
++        }
++    });
++}
++
++pub fn main_watched() -> Value {
++    let mut main = MAIN.lock();
++    let main = main.get_or_insert_default();
++    main.on = false;
++    json!({
++        "routed": main.routed,
++        "routeUs": main.route_us,
++        "longestRouteUs": main.longest_route_us,
++        "absorbUs": main.absorb_us,
++        "longestAbsorbUs": main.longest_absorb_us,
++        "spawnUs": main.spawn_us,
++        "longestSpawnUs": main.longest_spawn_us,
++        "mostHeld": main.most_held,
++        "longestWaitUs": main.longest_wait_us,
++        "waitsUs": main.waits_us,
++    })
++}
++
++pub fn proof(line: &Value) {
++    use std::io::Write as _;
++    let Some(folder) = std::env::var_os("ARDIA_DATA_DIR") else {
++        return;
++    };
++    let path = std::path::Path::new(&folder).join("proof.jsonl");
++    if let Ok(mut file) = std::fs::File::options()
++        .create(true)
++        .append(true)
++        .open(path)
++    {
++        let _ = writeln!(file, "{line}");
++    }
++}
++
+ fn truthy(value: &Value) -> bool {
+     !matches!(value, Value::Null | Value::Bool(false))
+         && value.as_str().is_none_or(|s| !s.is_empty())
+diff --git a/crates/ardia-app/src/control_ops/devtools_inspect.rs b/crates/ardia-app/src/control_ops/devtools_inspect.rs
+index 30f5cb380b5..3fa09f2efc9 100644
+--- a/crates/ardia-app/src/control_ops/devtools_inspect.rs
++++ b/crates/ardia-app/src/control_ops/devtools_inspect.rs
+@@ -128,6 +128,7 @@ impl Inspection {
+     }
+ 
+     pub async fn send(&self, method: &str, params: Value) -> Result<Value, ControlError> {
++        let _told = super::devtools::SendTimed::new(method);
+         let Some(&known) = INSPECTION_METHODS.iter().find(|m| **m == method) else {
+             return Err(refused(format!(
+                 "An inspection session never sends {method}."
+diff --git a/crates/ardia-app/src/control_ops/perf.rs b/crates/ardia-app/src/control_ops/perf.rs
+index b6b195cef06..abbf117dc04 100644
+--- a/crates/ardia-app/src/control_ops/perf.rs
++++ b/crates/ardia-app/src/control_ops/perf.rs
+@@ -237,6 +237,7 @@ fn absorb(
+     truncated: &mut bool,
+     batch: Vec<(String, Value)>,
+ ) -> Option<Value> {
++    let _timed = super::devtools::AbsorbTimed::new();
+     let mut done = None;
+     for (method, params) in batch {
+         if method == TRANSPORT_LOSS {
+@@ -291,6 +292,9 @@ async fn record(
+         return Err(failed(SESSION_ENDED));
+     }
+     absorb(&mut events, &mut truncated, inspection.events()?);
++    if let Ok(app) = serving.still() {
++        super::devtools::watch_main(&app);
++    }
+     inspection.send("Tracing.end", json!({})).await?;
+     let started = Instant::now();
+     let mut finished = None;
+@@ -304,6 +308,7 @@ async fn record(
+         }
+     }
+     let complete = finished.is_some();
++    let main = super::devtools::main_watched();
+     if finished.as_ref().and_then(|f| f.get("dataLossOccurred")) == Some(&Value::Bool(true)) {
+         truncated = true;
+     }
+@@ -312,6 +317,32 @@ async fn record(
+             "The trace didn't finish in time, so there's nothing to analyse.",
+         ));
+     }
++    let mut kinds = std::collections::BTreeMap::<&str, u64>::new();
++    for event in &events {
++        *kinds
++            .entry(event["name"].as_str().unwrap_or("?"))
++            .or_default() += 1;
++    }
++    let navigations = || {
++        events
++            .iter()
++            .filter(|event| event["name"] == "navigationStart")
++    };
++    let frame = navigations()
++        .find(|event| {
++            event["args"]["data"]["documentLoaderURL"]
++                .as_str()
++                .is_some_and(|url| url.starts_with("http"))
++        })
++        .map_or(Value::Null, |event| event["args"]["frame"].clone());
++    let starts: Vec<Value> = navigations()
++        .filter(|event| event["args"]["frame"] == frame)
++        .take(8)
++        .map(|event| json!({ "ts": event["ts"], "pid": event["pid"], "args": event["args"] }))
++        .collect();
++    super::devtools::proof(
++        &json!({ "trace": { "starts": starts, "entries": events.len(), "kinds": kinds, "truncated": truncated, "complete": complete, "deliverMs": started.elapsed().as_millis() as u64, "main": main } }),
++    );
+     Ok(Recording {
+         events,
+         truncated,
+diff --git a/crates/ardia-app/src/events_pump.rs b/crates/ardia-app/src/events_pump.rs
+index cf9459725dc..a5d1d75fba4 100644
+--- a/crates/ardia-app/src/events_pump.rs
++++ b/crates/ardia-app/src/events_pump.rs
+@@ -1513,7 +1513,7 @@ impl AppCoordinator {
+                         .plugins_v3()
+                         .is_some_and(|plugins| plugins.route_cdp(&service.payload));
+                     if !for_a_plugin {
+-                        crate::control_ops::devtools::route(&service.payload);
++                        crate::control_ops::devtools::timed_route(&service.payload);
+                     }
+                 }
+                 ardia_engine::ServiceTopic::EngineCounts => {

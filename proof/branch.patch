@@ -1,0 +1,1871 @@
+diff --git a/crates/ardia-app/src/control_events.rs b/crates/ardia-app/src/control_events.rs
+index 52004f537f2..e13d6496c55 100644
+--- a/crates/ardia-app/src/control_events.rs
++++ b/crates/ardia-app/src/control_events.rs
+@@ -2,7 +2,6 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+ use std::io::Write;
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
+-use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+ use std::time::{Duration, Instant};
+ 
+ use ardia_state::actions::Topics;
+@@ -78,7 +77,6 @@ const MAX_THRESHOLDS: usize = 8;
+ const MAX_SERVED_HOOKS: usize = 100;
+ const LAUNCH_REPLAY: Duration = Duration::from_secs(120);
+ const IDLE_SCAN: Duration = Duration::from_secs(30);
+-const QUEUE: usize = 1024;
+ const LINE_BYTE_LIMIT: usize = 1024 * 1024;
+ const DROPPED_MARKER_ROOM: usize = 64;
+ 
+@@ -189,14 +187,11 @@ pub type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
+ 
+ pub type Permit = Arc<dyn Fn() -> bool + Send + Sync>;
+ 
+-struct Queue {
+-    sender: SyncSender<crate::counted::Counted<String>>,
+-    alive: Arc<AtomicBool>,
+-}
++struct Queue(Arc<Outbox>);
+ 
+ impl Drop for Queue {
+     fn drop(&mut self) {
+-        self.alive.store(false, Ordering::Release);
++        self.0.close();
+     }
+ }
+ 
+@@ -519,39 +514,39 @@ pub fn redacted(data: &Value) -> Value {
+     out
+ }
+ 
+-fn queue_for(
+-    book: &mut Book,
+-    connection: u64,
+-) -> Option<SyncSender<crate::counted::Counted<String>>> {
++fn queue_for(book: &mut Book, connection: u64) -> Option<Arc<Outbox>> {
+     if let Some(queue) = book.queues.get(&connection) {
+-        return Some(queue.sender.clone());
++        return Some(queue.0.clone());
+     }
+     let (writer, permit) = book.writers.get(&connection)?.clone();
+-    let (sender, receiver) = sync_channel::<crate::counted::Counted<String>>(QUEUE);
+-    let alive = Arc::new(AtomicBool::new(true));
+-    let open = alive.clone();
++    let outbox = Arc::new(Outbox::within(outbox::CLIENT));
++    let waiting = outbox.clone();
+     let spawned = std::thread::Builder::new()
+         .name("ardia-control-events".into())
+         .spawn(move || {
+-            while let Ok(line) = receiver.recv() {
++            while let Some(line) = waiting.next() {
+                 let _counting = line.enter();
+-                if !open.load(Ordering::Acquire) || !write_permitted(&writer, &*permit, line.get())
+-                {
+-                    return;
++                if !write_permitted(&writer, &*permit, line.get()) {
++                    return waiting.close();
+                 }
+             }
+         });
+     if spawned.is_err() {
+         return None;
+     }
+-    book.queues.insert(
+-        connection,
+-        Queue {
+-            sender: sender.clone(),
+-            alive,
+-        },
+-    );
+-    Some(sender)
++    book.queues.insert(connection, Queue(outbox.clone()));
++    Some(outbox)
++}
++
++fn enqueue(book: &mut Book, connection: u64, line: String) -> bool {
++    let Some(outbox) = queue_for(book, connection) else {
++        return false;
++    };
++    let sent = outbox.send(crate::counted::Counted::new(line));
++    if sent == Sent::Closed {
++        book.queues.remove(&connection);
++    }
++    sent == Sent::Queued
+ }
+ 
+ fn deliver_to(book: &mut Book, connection: u64, name: &'static str, data: &Value, time: i64) {
+@@ -577,15 +572,8 @@ fn deliver_to(book: &mut Book, connection: u64, name: &'static str, data: &Value
+     } else {
+         event_line(name, time, &redacted(data))
+     };
+-    let Some(queue) = queue_for(book, connection) else {
+-        return;
+-    };
+-    match queue.try_send(crate::counted::Counted::new(line)) {
+-        Ok(()) => ardia_telemetry::counts::count("cli_events_sent"),
+-        Err(TrySendError::Full(_)) => ardia_telemetry::counts::count("cli_events_dropped"),
+-        Err(TrySendError::Disconnected(_)) => {
+-            book.queues.remove(&connection);
+-        }
++    if enqueue(book, connection, line) {
++        ardia_telemetry::counts::count("cli_events_sent");
+     }
+ }
+ 
+@@ -635,22 +623,7 @@ pub fn wanted(name: &str) -> bool {
+ }
+ 
+ pub fn send_line(connection: u64, line: String) -> bool {
+-    with_book(|book| {
+-        let Some(queue) = queue_for(book, connection) else {
+-            return false;
+-        };
+-        match queue.try_send(crate::counted::Counted::new(line)) {
+-            Ok(()) => true,
+-            Err(TrySendError::Full(_)) => {
+-                ardia_telemetry::counts::count("cli_events_dropped");
+-                false
+-            }
+-            Err(TrySendError::Disconnected(_)) => {
+-                book.queues.remove(&connection);
+-                false
+-            }
+-        }
+-    })
++    with_book(|book| enqueue(book, connection, line))
+ }
+ 
+ fn shown_url(url: &str) -> String {
+@@ -1474,7 +1447,10 @@ pub fn diff(
+ }
+ 
+ mod bookmarks;
++mod outbox;
++
+ pub use bookmarks::bookmark_changes;
++use outbox::{Outbox, Sent};
+ 
+ fn shown_tabs(state: &BrowserState) -> HashSet<TabId> {
+     crate::menu_bridge::focused_window(state)
+diff --git a/crates/ardia-app/src/control_events/outbox.rs b/crates/ardia-app/src/control_events/outbox.rs
+new file mode 100644
+index 00000000000..2569c426061
+--- /dev/null
++++ b/crates/ardia-app/src/control_events/outbox.rs
+@@ -0,0 +1,146 @@
++use std::collections::VecDeque;
++
++use parking_lot::{Condvar, Mutex};
++
++use super::LINE_BYTE_LIMIT;
++use crate::counted::Counted;
++
++const DECIDE: &str = "{\"decide\":";
++
++#[derive(Clone, Copy)]
++pub struct Limits {
++    pub events: usize,
++    pub bytes: usize,
++}
++
++pub const CLIENT: Limits = Limits {
++    events: 4096,
++    bytes: 32 * 1024 * 1024,
++};
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Sent {
++    Queued,
++    Refused,
++    Closed,
++}
++
++struct Waiting {
++    line: Counted<String>,
++    event: bool,
++}
++
++impl Waiting {
++    fn bytes(&self) -> usize {
++        std::mem::size_of::<Self>() + self.line.get().len()
++    }
++}
++
++#[derive(Default)]
++struct Held {
++    lines: VecDeque<Waiting>,
++    events: usize,
++    bytes: usize,
++    dropped: u64,
++    closed: bool,
++}
++
++impl Held {
++    fn remove(&mut self, at: usize) -> Option<Waiting> {
++        let waiting = self.lines.remove(at)?;
++        self.bytes -= waiting.bytes();
++        self.events -= usize::from(waiting.event);
++        Some(waiting)
++    }
++
++    fn drop_oldest_event(&mut self) -> bool {
++        let oldest = self.lines.iter().position(|waiting| waiting.event);
++        let waiting = oldest.and_then(|at| self.remove(at));
++        waiting.map(|waiting| self.miss(waiting)).is_some()
++    }
++
++    fn miss(&mut self, waiting: Waiting) {
++        self.dropped += 1;
++        let _counting = waiting.line.enter();
++        ardia_telemetry::counts::count("cli_events_dropped");
++    }
++
++    fn mark(&mut self, line: &mut String) {
++        if self.dropped == 0 {
++            return;
++        }
++        let marker = format!("{{\"dropped\":{},", self.dropped);
++        if line.starts_with('{') && line.len() + marker.len() <= LINE_BYTE_LIMIT {
++            line.replace_range(..1, &marker);
++            self.dropped = 0;
++        }
++    }
++}
++
++pub struct Outbox {
++    limits: Limits,
++    held: Mutex<Held>,
++    ready: Condvar,
++}
++
++impl Outbox {
++    pub fn within(limits: Limits) -> Self {
++        Self {
++            limits,
++            held: Mutex::default(),
++            ready: Condvar::new(),
++        }
++    }
++
++    pub fn send(&self, line: Counted<String>) -> Sent {
++        let event = !line.get().starts_with(DECIDE);
++        let waiting = Waiting { line, event };
++        let bytes = waiting.bytes();
++        let mut held = self.held.lock();
++        if held.closed {
++            return Sent::Closed;
++        }
++        while held.bytes + bytes > self.limits.bytes || (event && held.events >= self.limits.events)
++        {
++            if held.drop_oldest_event() {
++                continue;
++            }
++            if event {
++                held.miss(waiting);
++            }
++            return Sent::Refused;
++        }
++        held.bytes += bytes;
++        held.events += usize::from(event);
++        held.lines.push_back(waiting);
++        self.ready.notify_one();
++        Sent::Queued
++    }
++
++    pub fn next(&self) -> Option<Counted<String>> {
++        let mut held = self.held.lock();
++        loop {
++            if held.closed {
++                return None;
++            }
++            if let Some(mut waiting) = held.remove(0) {
++                if waiting.event {
++                    held.mark(waiting.line.get_mut());
++                }
++                return Some(waiting.line);
++            }
++            self.ready.wait(&mut held);
++        }
++    }
++
++    pub fn close(&self) {
++        *self.held.lock() = Held {
++            closed: true,
++            ..Held::default()
++        };
++        self.ready.notify_all();
++    }
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/crates/ardia-app/src/control_events/outbox/tests.rs b/crates/ardia-app/src/control_events/outbox/tests.rs
+new file mode 100644
+index 00000000000..006eab11dda
+--- /dev/null
++++ b/crates/ardia-app/src/control_events/outbox/tests.rs
+@@ -0,0 +1,128 @@
++use serde_json::{Value, json};
++
++use super::*;
++
++const PAD: usize = 100;
++
++fn event(id: u64, pad: usize) -> String {
++    json!({ "event": "e", "id": id, "pad": "x".repeat(pad) }).to_string()
++}
++
++fn decide(id: u64, pad: usize) -> String {
++    json!({ "decide": format!("d{id}"), "id": id, "pad": "x".repeat(pad) }).to_string()
++}
++
++fn send(outbox: &Outbox, line: String) -> Sent {
++    let sent = outbox.send(Counted::new(line));
++    let held = outbox.held.lock();
++    let kept: usize = held.lines.iter().map(Waiting::bytes).sum();
++    assert_eq!(kept, held.bytes, "the count matches what is really kept");
++    assert!(held.bytes <= outbox.limits.bytes && held.events <= outbox.limits.events);
++    sent
++}
++
++fn read(outbox: &Outbox) -> Value {
++    let line = outbox.next().expect("open").into_inner();
++    assert!(line.len() < LINE_BYTE_LIMIT);
++    serde_json::from_str(&line).expect("still JSON")
++}
++
++#[test]
++fn a_reader_that_falls_behind_keeps_the_newest_events_and_learns_how_many_it_missed() {
++    let outbox = Outbox::within(CLIENT);
++    assert_eq!(send(&outbox, decide(0, PAD)), Sent::Queued);
++    for id in 1..=50 {
++        assert_eq!(send(&outbox, event(id, 1000 * 1024)), Sent::Queued);
++    }
++    assert_eq!(read(&outbox)["decide"], "d0", "a question is never dropped");
++    let first = read(&outbox);
++    let missed = first["dropped"].as_u64().expect("the marker");
++    assert!(missed >= 17, "{missed}");
++    assert_eq!(first["id"], missed + 1);
++    for id in missed + 2..=50 {
++        let next = read(&outbox);
++        assert_eq!(next["id"], id);
++        assert!(next.get("dropped").is_none(), "each loss is told once");
++    }
++}
++
++#[test]
++fn small_events_are_limited_by_count_and_say_so_too() {
++    let outbox = Outbox::within(CLIENT);
++    for id in 1..=CLIENT.events as u64 + 3 {
++        assert_eq!(send(&outbox, event(id, 0)), Sent::Queued);
++    }
++    let first = read(&outbox);
++    assert_eq!((&first["dropped"], &first["id"]), (&json!(3), &json!(4)));
++}
++
++#[test]
++fn closing_frees_the_lines_and_wakes_the_writer() {
++    let outbox = std::sync::Arc::new(Outbox::within(CLIENT));
++    let writer = std::thread::spawn({
++        let outbox = outbox.clone();
++        move || outbox.next().is_none()
++    });
++    outbox.close();
++    assert!(writer.join().expect("joined"));
++    assert_eq!(send(&outbox, event(1, PAD)), Sent::Closed);
++    assert_eq!(outbox.held.lock().lines.len(), 0);
++}
++
++#[test]
++fn every_short_run_stays_within_both_limits_and_accounts_for_every_event() {
++    const STEPS: [&str; 5] = ["event", "large event", "question", "large question", "read"];
++    const LENGTH: u32 = 6;
++    let small = std::mem::size_of::<Waiting>() + event(1, 0).len();
++    let limits = Limits {
++        events: 2,
++        bytes: small * 4,
++    };
++    for run in 0..STEPS.len().pow(LENGTH) {
++        let outbox = Outbox::within(limits);
++        let (mut events, mut asked) = (0, Vec::new());
++        let (mut seen, mut answered) = (0, Vec::new());
++        let mut take = || {
++            let line = read(&outbox);
++            let id = line["id"].as_u64().expect("an id");
++            if line.get("decide").is_some() {
++                answered.push(id);
++                return;
++            }
++            let missed = line["dropped"].as_u64().unwrap_or(0);
++            assert_eq!(id, seen + missed + 1, "run {run}: {line}");
++            seen = id;
++        };
++        for at in 0..LENGTH {
++            let step = STEPS[run / STEPS.len().pow(at) % STEPS.len()];
++            let pad = if step.starts_with("large") { small } else { 0 };
++            if step == "read" {
++                if !outbox.held.lock().lines.is_empty() {
++                    take();
++                }
++            } else if step.ends_with("event") {
++                events += 1;
++                send(&outbox, event(events, pad));
++            } else {
++                let id = u64::from(at);
++                if send(&outbox, decide(id, pad)) == Sent::Queued {
++                    asked.push(id);
++                }
++            }
++        }
++        while !outbox.held.lock().lines.is_empty() {
++            take();
++        }
++        send(&outbox, event(events + 1, 0));
++        take();
++        assert_eq!(
++            seen,
++            events + 1,
++            "run {run}: a loss is told with the next event"
++        );
++        assert_eq!(
++            answered, asked,
++            "run {run}: every queued question arrives in order"
++        );
++    }
++}
+diff --git a/crates/ardia-app/src/control_ops/challenge.rs b/crates/ardia-app/src/control_ops/challenge.rs
+index cf67c787f6d..967e8736047 100644
+--- a/crates/ardia-app/src/control_ops/challenge.rs
++++ b/crates/ardia-app/src/control_ops/challenge.rs
+@@ -819,9 +819,9 @@ async fn read_frame(
+     }
+ }
+ 
+-fn attached_children(session: i64) -> Vec<(String, String)> {
++async fn attached_children(session: i64) -> Vec<(String, String)> {
+     let mut children = Vec::new();
+-    for (method, params) in inspection_events(session).unwrap_or_default() {
++    for (method, params) in inspection_events(session).await.unwrap_or_default() {
+         if method != "Target.attachedToTarget" {
+             continue;
+         }
+@@ -858,7 +858,7 @@ async fn read_all(session: &Session, expression: &str) -> Found {
+         read_session(session, None, expression, &mut read),
+         timer(SETTLE)
+     );
+-    for (child, url) in attached_children(session.session) {
++    for (child, url) in attached_children(session.session).await {
+         if own_page(&url) {
+             read.skip("webui");
+             continue;
+diff --git a/crates/ardia-app/src/control_ops/devtools.rs b/crates/ardia-app/src/control_ops/devtools.rs
+index 5a0df3b555f..69d801fa1ef 100644
+--- a/crates/ardia-app/src/control_ops/devtools.rs
++++ b/crates/ardia-app/src/control_ops/devtools.rs
+@@ -13,6 +13,11 @@ use super::targets::{STOPPED, Serving, tab_of};
+ use crate::coordinator::AppCoordinator;
+ use crate::ipc::ControlError;
+ 
++mod held;
++
++use held::{Events, HeldEvents};
++pub use held::{Loss, TRANSPORT_LOSS};
++
+ pub const MAX_BATCH: usize = 64;
+ const MAX_PARALLEL_BATCH: usize = 8;
+ const BATCH_ENVELOPE_BYTES: usize = 4 * 1024;
+@@ -543,20 +548,17 @@ fn sessions(_c: &AppCoordinator, connection: u64, _params: &Value) -> Result<Val
+ struct Watched {
+     profile: String,
+     owner: String,
+-    events: Vec<(String, Value)>,
++    events: HeldEvents,
+ }
+ 
+-type HeldEvents = HashMap<i64, Watched>;
++type Inspections = HashMap<i64, Watched>;
+ 
+-static INSPECTING: PerScope<HeldEvents> = PerScope::new();
++static INSPECTING: PerScope<Inspections> = PerScope::new();
+ 
+-fn with_inspecting<R>(run: impl FnOnce(&mut HeldEvents) -> R) -> R {
++fn with_inspecting<R>(run: impl FnOnce(&mut Inspections) -> R) -> R {
+     INSPECTING.with(run)
+ }
+ 
+-pub const INSPECT_HELD_EVENTS: usize = 20_000;
+-pub const TRANSPORT_LOSS: &str = "Ardia.transportLoss";
+-
+ pub fn inspection_open(session: i64) -> bool {
+     with_inspecting(|book| book.contains_key(&session))
+ }
+@@ -572,17 +574,16 @@ pub fn watch_inspection(session: i64, profile: &str, owner: &str) {
+             Watched {
+                 profile: profile.to_owned(),
+                 owner: owner.to_owned(),
+-                events: Vec::new(),
++                events: HeldEvents::default(),
+             },
+         )
+     });
+ }
+ 
+-pub fn inspection_events(session: i64) -> Option<Vec<(String, Value)>> {
+-    with_inspecting(|book| {
+-        book.get_mut(&session)
+-            .map(|watched| std::mem::take(&mut watched.events))
+-    })
++pub async fn inspection_events(session: i64) -> Option<Events> {
++    let taken =
++        with_inspecting(|book| book.get_mut(&session).map(|watched| watched.events.take()))?;
++    Some(taken.read().await)
+ }
+ 
+ pub fn forget_inspection(session: i64) {
+@@ -603,24 +604,13 @@ pub fn route(payload: &Value) {
+             ended = true;
+             return true;
+         }
+-        let lost = payload.get("cut") == Some(&Value::Bool(true))
+-            || ["dropped", "droppedByHost"].iter().any(|k| {
+-                payload
+-                    .get(*k)
+-                    .and_then(Value::as_f64)
+-                    .is_some_and(|n| n > 0.0)
+-            });
+-        if lost && events.len() < INSPECT_HELD_EVENTS {
+-            events.push((TRANSPORT_LOSS.to_owned(), json!({})));
+-        }
++        let told = |key| payload.get(key).and_then(Value::as_f64).unwrap_or(0.0) as u64;
++        let cut = u64::from(payload.get("cut") == Some(&Value::Bool(true)));
++        events.lose(cut + told("dropped") + told("droppedByHost"));
+         if let Some(method) = payload.get("method").and_then(Value::as_str)
+             && payload.get("cut") != Some(&Value::Bool(true))
+-            && events.len() < INSPECT_HELD_EVENTS
+         {
+-            events.push((
+-                method.to_owned(),
+-                payload.get("params").cloned().unwrap_or(json!({})),
+-            ));
++            events.hold(method, payload.get("params").unwrap_or(&json!({})));
+         }
+         true
+     });
+@@ -711,6 +701,17 @@ async fn session_gone(
+     )
+ }
+ 
++pub fn lose_from_every_inspection() -> Vec<(i64, String, String)> {
++    with_inspecting(|book| {
++        book.iter_mut()
++            .map(|(session, watched)| {
++                watched.events.lose_uncounted();
++                (*session, watched.profile.clone(), watched.owner.clone())
++            })
++            .collect()
++    })
++}
++
+ pub fn reconcile(c: &AppCoordinator) {
+     LOSSES.with(|losses| *losses += 1);
+     let held: Vec<(i64, Owned)> = with_sessions(|sessions| {
+@@ -719,16 +720,7 @@ pub fn reconcile(c: &AppCoordinator) {
+             .map(|(session, owned)| (*session, owned.clone()))
+             .collect()
+     });
+-    let inspected: Vec<(i64, String, String)> = with_inspecting(|book| {
+-        book.iter_mut()
+-            .map(|(session, watched)| {
+-                if watched.events.len() < INSPECT_HELD_EVENTS {
+-                    watched.events.push((TRANSPORT_LOSS.to_owned(), json!({})));
+-                }
+-                (*session, watched.profile.clone(), watched.owner.clone())
+-            })
+-            .collect()
+-    });
++    let inspected = lose_from_every_inspection();
+     if held.is_empty() && inspected.is_empty() {
+         return;
+     }
+diff --git a/crates/ardia-app/src/control_ops/devtools/held.rs b/crates/ardia-app/src/control_ops/devtools/held.rs
+new file mode 100644
+index 00000000000..978be589657
+--- /dev/null
++++ b/crates/ardia-app/src/control_ops/devtools/held.rs
+@@ -0,0 +1,202 @@
++use std::io::{self, Write};
++
++use serde_json::{Value, json};
++
++pub const TRANSPORT_LOSS: &str = "Ardia.transportLoss";
++const TRACE_DONE: &str = "Tracing.tracingComplete";
++
++#[derive(Clone, Copy)]
++pub struct Limits {
++    pub events: usize,
++    pub bytes: usize,
++    pub kept_for_trace_end: usize,
++}
++
++pub const INSPECTION: Limits = Limits {
++    events: 20_000,
++    bytes: 64 * 1024 * 1024,
++    kept_for_trace_end: 4 * 1024,
++};
++
++struct HeldEvent {
++    method: Box<str>,
++    params: Box<str>,
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Loss {
++    dropped: u64,
++    uncounted: bool,
++}
++
++impl Loss {
++    pub fn told_by(params: &Value) -> Self {
++        let dropped = params["dropped"].as_u64();
++        Self {
++            dropped: dropped.unwrap_or(0),
++            uncounted: dropped.is_none(),
++        }
++    }
++
++    pub fn add(&mut self, other: Self) {
++        self.dropped = self.dropped.saturating_add(other.dropped);
++        self.uncounted |= other.uncounted;
++    }
++
++    pub fn mark(self, answer: &mut Value) {
++        if self != Self::default() {
++            answer["truncated"] = json!(true);
++            answer["eventsDropped"] = self.count();
++        }
++    }
++
++    fn count(self) -> Value {
++        (!self.uncounted).then_some(self.dropped).into()
++    }
++
++    fn event(self) -> Option<(String, Value)> {
++        (self != Self::default()).then(|| {
++            (
++                TRANSPORT_LOSS.to_owned(),
++                json!({ "dropped": self.count() }),
++            )
++        })
++    }
++}
++
++pub struct HeldEvents {
++    limits: Limits,
++    events: Vec<HeldEvent>,
++    bytes: usize,
++    lost: Loss,
++}
++
++impl Default for HeldEvents {
++    fn default() -> Self {
++        Self::within(INSPECTION)
++    }
++}
++
++impl HeldEvents {
++    pub fn within(limits: Limits) -> Self {
++        Self {
++            limits,
++            events: Vec::new(),
++            bytes: 0,
++            lost: Loss::default(),
++        }
++    }
++
++    pub fn lose(&mut self, dropped: u64) {
++        self.lost.dropped = self.lost.dropped.saturating_add(dropped);
++    }
++
++    pub fn lose_uncounted(&mut self) {
++        self.lost.uncounted = true;
++    }
++
++    pub fn hold(&mut self, method: &str, params: &Value) {
++        let (slots, bytes) = if method == TRACE_DONE {
++            (self.limits.events, self.limits.bytes)
++        } else {
++            (
++                self.limits.events - 1,
++                self.limits.bytes - self.limits.kept_for_trace_end,
++            )
++        };
++        let envelope = std::mem::size_of::<HeldEvent>() + method.len();
++        let written = bytes
++            .checked_sub(self.bytes + envelope)
++            .filter(|_| self.events.len() < slots)
++            .and_then(|room| written_within(params, room));
++        let Some(params) = written else {
++            return self.lose(1);
++        };
++        self.bytes += envelope + params.len();
++        self.events.push(HeldEvent {
++            method: method.into(),
++            params,
++        });
++    }
++
++    pub fn take(&mut self) -> Taken {
++        Taken(std::mem::replace(self, Self::within(self.limits)))
++    }
++}
++
++pub type Events = Vec<(String, Value)>;
++
++#[must_use]
++pub struct Taken(HeldEvents);
++
++impl Taken {
++    pub async fn read(self) -> Events {
++        self.read_with(parsed).await
++    }
++
++    async fn read_with(self, parse: fn(HeldEvents) -> Events) -> Events {
++        let held = self.0;
++        let mut all_lost = held.lost;
++        if held.events.is_empty() {
++            return all_lost.event().into_iter().collect();
++        }
++        all_lost.dropped = all_lost.dropped.saturating_add(held.events.len() as u64);
++        let (send, receive) = futures::channel::oneshot::channel();
++        let job = move || {
++            let _ = send.send(parse(held));
++        };
++        let token = crate::counted::token();
++        if let Err(problem) = crate::counted::thread_under("ardia-devtools-events", token, job) {
++            log::warn!("held DevTools events couldn't be read: {problem}");
++        }
++        receive
++            .await
++            .unwrap_or_else(|_| all_lost.event().into_iter().collect())
++    }
++}
++
++fn parsed(mut held: HeldEvents) -> Events {
++    let mut events = Vec::with_capacity(held.events.len() + 1);
++    for HeldEvent { method, params } in std::mem::take(&mut held.events) {
++        match serde_json::from_str(&params) {
++            Ok(params) => events.push((method.into(), params)),
++            Err(_) => held.lose(1),
++        }
++    }
++    events.extend(held.lost.event());
++    events
++}
++
++struct Room {
++    text: Vec<u8>,
++    left: usize,
++}
++
++impl Write for Room {
++    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
++        self.left = self
++            .left
++            .checked_sub(bytes.len())
++            .ok_or(io::ErrorKind::StorageFull)?;
++        self.text.extend_from_slice(bytes);
++        Ok(bytes.len())
++    }
++
++    fn flush(&mut self) -> io::Result<()> {
++        Ok(())
++    }
++}
++
++fn written_within(value: &Value, left: usize) -> Option<Box<str>> {
++    let mut room = Room {
++        text: Vec::new(),
++        left,
++    };
++    serde_json::to_writer(&mut room, value).ok()?;
++    String::from_utf8(room.text)
++        .ok()
++        .map(String::into_boxed_str)
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/crates/ardia-app/src/control_ops/devtools/held/tests.rs b/crates/ardia-app/src/control_ops/devtools/held/tests.rs
+new file mode 100644
+index 00000000000..e9f59e96dcd
+--- /dev/null
++++ b/crates/ardia-app/src/control_ops/devtools/held/tests.rs
+@@ -0,0 +1,234 @@
++use futures::executor::block_on;
++
++use super::*;
++use crate::control_ops::devtools::{inspection_events, route, watch_inspection, with_inspecting};
++use crate::control_scope::ControlScope;
++
++const MIB: usize = 1024 * 1024;
++
++fn sheet(session: i64, bytes: usize) -> Value {
++    json!({ "session": session, "method": "CSS.styleSheetAdded", "params": { "text": "x".repeat(bytes) } })
++}
++
++fn told_lost(events: &[(String, Value)]) -> Option<&Value> {
++    let mut told = events.iter().filter(|(m, _)| m == TRANSPORT_LOSS);
++    let lost = told.next().map(|(_, params)| &params["dropped"]);
++    assert!(told.next().is_none(), "a loss is told once");
++    lost
++}
++
++fn read(session: i64) -> Events {
++    block_on(inspection_events(session)).expect("still open")
++}
++
++fn held_bytes(session: i64) -> usize {
++    with_inspecting(|book| {
++        let held = &book[&session].events;
++        let kept: usize = held
++            .events
++            .iter()
++            .map(|e| std::mem::size_of::<HeldEvent>() + e.method.len() + e.params.len())
++            .sum();
++        assert_eq!(kept, held.bytes, "the count matches what is really kept");
++        kept
++    })
++}
++
++#[test]
++fn large_events_stay_under_the_byte_limit_and_the_reader_learns_some_were_dropped() {
++    let _scope = ControlScope::isolated();
++    watch_inspection(1, "", "o");
++    watch_inspection(2, "", "o");
++    let large = sheet(1, 15 * MIB);
++    for _ in 0..12 {
++        route(&large);
++        assert!(held_bytes(1) <= INSPECTION.bytes);
++    }
++    route(&sheet(2, 10));
++    route(&json!({ "session": 1, "method": TRACE_DONE, "params": { "dataLossOccurred": false } }));
++    let events = read(1);
++    let sheets = events
++        .iter()
++        .filter(|(m, _)| m == "CSS.styleSheetAdded")
++        .count();
++    assert_eq!(sheets, 4, "what fits is kept");
++    assert!(
++        events.iter().any(|(m, _)| m == TRACE_DONE),
++        "a full inspection still hears that its trace ended"
++    );
++    assert_eq!(told_lost(&events), Some(&json!(8)));
++    let other = read(2);
++    assert_eq!(other.len(), 1, "another inspection keeps its own events");
++    assert_eq!(told_lost(&other), None);
++    route(&sheet(1, 10));
++    let next = read(1);
++    assert_eq!(next.len(), 1, "reading frees the room again");
++    assert_eq!(told_lost(&next), None);
++}
++
++#[test]
++fn the_event_count_limit_reports_what_it_drops() {
++    let _scope = ControlScope::isolated();
++    watch_inspection(1, "", "o");
++    let small = json!({ "session": 1, "method": "Debugger.scriptParsed", "params": {} });
++    for _ in 0..INSPECTION.events + 5 {
++        route(&small);
++    }
++    route(&json!({ "session": 1, "method": TRACE_DONE }));
++    let events = read(1);
++    assert_eq!(events.len(), INSPECTION.events + 1);
++    assert!(events.iter().any(|(m, _)| m == TRACE_DONE));
++    assert_eq!(told_lost(&events), Some(&json!(6)));
++}
++
++#[test]
++fn a_full_queue_of_trace_events_from_the_engine_fits_twice() {
++    let event = json!({
++        "args": { "beginData": { "frame": "7F2C4E3B9A1D", "stackTrace": [{ "functionName": "r", "url": "https://www.example.com/static/js/main.js", "lineNumber": 1, "columnNumber": 233 }] } },
++        "cat": "devtools.timeline", "dur": 133, "name": "UpdateLayoutTree", "ph": "X", "pid": 4242, "tid": 259, "ts": 88_123_456_789_u64
++    });
++    let chunk = json!({ "value": vec![event; 4_000] });
++    let size = chunk.to_string().len();
++    let mut held = HeldEvents::default();
++    for _ in 0..(2 * ardia_engine::events::DEFAULT_EVENT_BYTES).div_ceil(size) {
++        held.hold("Tracing.dataCollected", &chunk);
++    }
++    let events = block_on(held.take().read());
++    assert_eq!(told_lost(&events), None);
++    assert_eq!(events[0].1, chunk, "a trace chunk comes back unchanged");
++}
++
++#[test]
++fn every_short_run_stays_within_both_limits_and_never_drops_in_silence() {
++    const LIMITS: Limits = Limits {
++        events: 4,
++        bytes: 260,
++        kept_for_trace_end: 60,
++    };
++    const STEPS: [&str; 7] = [
++        "small",
++        "medium",
++        "huge",
++        TRACE_DONE,
++        "engine dropped 2",
++        "unknown loss",
++        "take",
++    ];
++    const LENGTH: u32 = 5;
++    for run in 0..STEPS.len().pow(LENGTH) {
++        let mut held = HeldEvents::within(LIMITS);
++        let (mut offered, mut engine, mut unknown, mut done) = (Vec::new(), 0, false, false);
++        let steps = (0..LENGTH).map(|at| STEPS[run / STEPS.len().pow(at) % STEPS.len()]);
++        for step in steps.chain(["take"]) {
++            match step {
++                "engine dropped 2" => {
++                    held.lose(2);
++                    engine += 2;
++                }
++                "unknown loss" => {
++                    held.lose_uncounted();
++                    unknown = true;
++                }
++                "take" => {
++                    let mut events = parsed(held.take().0);
++                    let told = told_lost(&events).cloned();
++                    events.retain(|(method, _)| method != TRANSPORT_LOSS);
++                    let mut left = offered.iter();
++                    assert!(
++                        events.iter().all(|event| left.any(|sent| sent == event)),
++                        "run {run} kept the order"
++                    );
++                    let dropped = engine + offered.len() - events.len();
++                    let want = if unknown {
++                        Some(Value::Null)
++                    } else {
++                        (dropped > 0).then(|| json!(dropped))
++                    };
++                    assert_eq!(told, want, "run {run}: {events:?}");
++                    assert_eq!((held.bytes, held.events.len()), (0, 0));
++                    (offered, engine, unknown, done) = (Vec::new(), 0, false, false);
++                }
++                method => {
++                    if method == TRACE_DONE && std::mem::replace(&mut done, true) {
++                        continue;
++                    }
++                    let bytes = match method {
++                        "medium" => 60,
++                        "huge" => 400,
++                        _ => 1,
++                    };
++                    let params = json!("x".repeat(bytes));
++                    held.hold(method, &params);
++                    offered.push((method.to_owned(), params));
++                    if method == TRACE_DONE {
++                        assert_eq!(&*held.events.last().expect("kept").method, TRACE_DONE);
++                    }
++                }
++            }
++            assert!(held.bytes <= LIMITS.bytes && held.events.len() <= LIMITS.events);
++        }
++    }
++}
++
++#[test]
++fn held_events_are_parsed_on_another_thread_with_the_inspection_free_to_take_more() {
++    fn whereabouts(held: HeldEvents) -> Events {
++        let thread = format!("{:?}", std::thread::current().id());
++        vec![(thread, json!(held.events.len()))]
++    }
++    let _scope = ControlScope::isolated();
++    watch_inspection(1, "", "o");
++    route(&sheet(1, 10));
++    let taken = with_inspecting(|book| book.get_mut(&1).map(|w| w.events.take())).expect("open");
++    route(&sheet(1, 10));
++    let parsed_there = block_on(taken.read_with(whereabouts));
++    let here = format!("{:?}", std::thread::current().id());
++    assert_ne!(
++        parsed_there[0].0, here,
++        "parsing must not hold up the main thread"
++    );
++    assert_eq!(parsed_there[0].1, 1);
++    assert_eq!(
++        read(1).len(),
++        1,
++        "an event that arrives before the parse is kept"
++    );
++}
++
++#[test]
++fn a_parse_that_dies_counts_as_a_loss() {
++    let mut held = HeldEvents::default();
++    held.hold("CSS.styleSheetAdded", &json!({}));
++    held.hold("CSS.styleSheetAdded", &json!({}));
++    held.lose(3);
++    let events = block_on(held.take().read_with(|_| panic!("on purpose")));
++    assert_eq!(told_lost(&events), Some(&json!(5)));
++    assert!(block_on(held.take().read()).is_empty());
++}
++
++#[test]
++fn what_the_engine_dropped_or_cut_is_counted_once() {
++    let _scope = ControlScope::isolated();
++    watch_inspection(1, "", "o");
++    route(&json!({ "session": 1, "method": "A.a", "params": {}, "dropped": 2.0 }));
++    route(&json!({ "session": 1, "method": "A.b", "cut": true, "bytes": 1 }));
++    route(&json!({ "session": 1, "method": "A.c", "cut": true, "dropped": 4, "droppedByHost": 1 }));
++    let events = read(1);
++    assert_eq!(told_lost(&events), Some(&json!(2 + 1 + 1 + 4 + 1)));
++    assert_eq!(events.len(), 2, "a cut event isn't kept");
++    let mut loss = Loss::default();
++    let mut answer = json!({});
++    loss.mark(&mut answer);
++    assert_eq!(
++        answer,
++        json!({}),
++        "an answer that lost nothing is unchanged"
++    );
++    loss.add(Loss::told_by(&json!({ "dropped": 9 })));
++    loss.add(Loss::told_by(&json!({ "dropped": 1 })));
++    loss.mark(&mut answer);
++    assert_eq!(answer, json!({ "truncated": true, "eventsDropped": 10 }));
++    loss.add(Loss::told_by(&json!({ "dropped": null })));
++    loss.mark(&mut answer);
++    assert_eq!(answer, json!({ "truncated": true, "eventsDropped": null }));
++}
+diff --git a/crates/ardia-app/src/control_ops/devtools_inspect.rs b/crates/ardia-app/src/control_ops/devtools_inspect.rs
+index 30f5cb380b5..3a1ee559a15 100644
+--- a/crates/ardia-app/src/control_ops/devtools_inspect.rs
++++ b/crates/ardia-app/src/control_ops/devtools_inspect.rs
+@@ -2,7 +2,9 @@ use std::time::Duration;
+ 
+ use serde_json::{Value, json};
+ 
+-use super::devtools::{forget_inspection, inspect_owner, inspection_events, watch_inspection};
++use super::devtools::{
++    Loss, TRANSPORT_LOSS, forget_inspection, inspect_owner, inspection_events, watch_inspection,
++};
+ use super::issues::{MAX_ISSUES, describe_issues};
+ use super::kit::{bad, failed, or_done, refused};
+ use super::source_maps::{MAX_MAPS_PER_CALL, Resolver};
+@@ -83,6 +85,8 @@ pub struct Inspection {
+     owner: String,
+     session: i64,
+     enabled: parking_lot::Mutex<Vec<&'static str>>,
++    lost: parking_lot::Mutex<Loss>,
++    reading: futures::lock::Mutex<()>,
+ }
+ 
+ impl Inspection {
+@@ -124,9 +128,29 @@ impl Inspection {
+             owner,
+             session,
+             enabled: parking_lot::Mutex::new(Vec::new()),
++            lost: parking_lot::Mutex::default(),
++            reading: futures::lock::Mutex::default(),
+         })
+     }
+ 
++    #[cfg(test)]
++    pub fn watching(session: i64) -> Self {
++        Self::watching_on(ardia_engine::MockBrowserEngine::started(), session)
++    }
++
++    #[cfg(test)]
++    fn watching_on(engine: ardia_engine::MockBrowserEngine, session: i64) -> Self {
++        Self {
++            engine: std::sync::Arc::new(engine),
++            profile: String::new(),
++            owner: "o".into(),
++            session,
++            enabled: parking_lot::Mutex::new(Vec::new()),
++            lost: parking_lot::Mutex::default(),
++            reading: futures::lock::Mutex::default(),
++        }
++    }
++
+     pub async fn send(&self, method: &str, params: Value) -> Result<Value, ControlError> {
+         let Some(&known) = INSPECTION_METHODS.iter().find(|m| **m == method) else {
+             return Err(refused(format!(
+@@ -145,8 +169,34 @@ impl Inspection {
+         inspection_reply(&reply)
+     }
+ 
+-    pub fn events(&self) -> Result<Vec<(String, Value)>, ControlError> {
+-        inspection_events(self.session).ok_or_else(|| failed(SESSION_ENDED))
++    pub async fn events(&self) -> Result<Vec<(String, Value)>, ControlError> {
++        let events = inspection_events(self.session)
++            .await
++            .ok_or_else(|| failed(SESSION_ENDED))?;
++        for (_, told) in events.iter().filter(|(method, _)| method == TRANSPORT_LOSS) {
++            self.lost.lock().add(Loss::told_by(told));
++        }
++        Ok(events)
++    }
++
++    pub async fn read_each(
++        &self,
++        wanted: &str,
++        mut record: impl FnMut(&Value),
++    ) -> Result<(), ControlError> {
++        let _turn = self.reading.lock().await;
++        let events = self.events().await?;
++        if self.is_closed() {
++            return Err(failed(SESSION_ENDED));
++        }
++        for (_, params) in events.iter().filter(|(method, _)| method == wanted) {
++            record(params);
++        }
++        Ok(())
++    }
++
++    pub fn mark_truncated(&self, answer: &mut Value) {
++        self.lost.lock().mark(answer);
+     }
+ 
+     pub fn session(&self) -> i64 {
+@@ -213,7 +263,7 @@ fn issues(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
+             Err(problem) => Err(problem),
+             Ok(_) => {
+                 let _ = timer(wait).await;
+-                inspection.events()
++                inspection.events().await
+             }
+         };
+         inspection.close();
+@@ -233,6 +283,7 @@ fn issues(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
+             described["issues"].as_array().map_or(0, Vec::len),
+         );
+         described["tab"] = json!(tab.as_str());
++        inspection.mark_truncated(&mut described);
+         done(Ok(described))
+     });
+ }
+@@ -270,7 +321,7 @@ async fn styles_in(
+         .send("CSS.getComputedStyleForNode", json!({ "nodeId": node }))
+         .await?;
+     let mut headers = std::collections::HashMap::new();
+-    for (method, params) in inspection.events()? {
++    for (method, params) in inspection.events().await? {
+         if method == "CSS.styleSheetAdded"
+             && headers.len() < 5000
+             && let Some((id, header)) = super::cascade::header_of(&params)
+@@ -281,10 +332,12 @@ async fn styles_in(
+     let wanted = properties
+         .filter(|p| !p.is_empty())
+         .unwrap_or_else(|| super::cascade::declared_properties(&matched));
+-    Ok(json!({
++    let mut result = json!({
+         "selector": selector,
+         "properties": super::cascade::cascade_for(&matched, &computed, &wanted, &headers),
+-    }))
++    });
++    inspection.mark_truncated(&mut result);
++    Ok(result)
+ }
+ 
+ fn styles(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
+@@ -349,7 +402,7 @@ fn cause_chain(_: &AppCoordinator, _: u64, _: &Value) -> Result<Value, ControlEr
+ 
+ pub const METHODS: &[SocketMethod] = &[
+     method! {
+-        "devtools.issues", false, Later(issues) wait Some(Duration::from_secs(30)), "{tab, issues:[{code, kind, severity, title, explanation, fix, reasons, affected:{request, nodeId, frameId, source, cookie}}], dropped, byKind}",
++        "devtools.issues", false, Later(issues) wait Some(Duration::from_secs(30)), "{tab, issues:[{code, kind, severity, title, explanation, fix, reasons, affected:{request, nodeId, frameId, source, cookie}}], dropped, byKind, truncated?, eventsDropped?}",
+         "DevTools Issues for a tab (CORS, cookies and SameSite, Content Security Policy, mixed content, deprecations, …), each explained with a fix and the affected request, element, source line or cookie (never its value). Or explain Audits.issueAdded payloads you pass as issues",
+         json!({ "type": "object", "properties": {
+             "tab": { "type": "string", "description": "A tab id from windows or tabs.list" },
+@@ -358,7 +411,7 @@ pub const METHODS: &[SocketMethod] = &[
+         }, "required": [], "additionalProperties": false })
+     },
+     method! {
+-        "devtools.styles", false, Later(styles) wait Some(Duration::from_secs(60)), "{tab, selector, properties:[{property, computed, winner:{value, important, origin, selector, specificity, source, inheritedFrom}, overridden:[{…, reason}]}]}",
++        "devtools.styles", false, Later(styles) wait Some(Duration::from_secs(60)), "{tab, selector, properties:[{property, computed, winner:{value, important, origin, selector, specificity, source, inheritedFrom}, overridden:[{…, reason}]}], truncated?, eventsDropped?}",
+         "Which CSS rule wins for each property of the first element matching a selector: the winning declaration with its selector, specificity, origin and stylesheet line, every overridden one with why it lost, and the computed value. Without properties, the ones the page's own rules set",
+         json!({ "type": "object", "properties": {
+             "tab": { "type": "string", "description": "A tab id from windows or tabs.list" },
+@@ -408,6 +461,36 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn styles_say_they_are_truncated_only_when_the_inspection_lost_events() {
++        let _scope = crate::control_scope::ControlScope::isolated();
++        let engine = ardia_engine::MockBrowserEngine::started();
++        engine.set_service_handler("ac_cli_devtools_send", |_, args| {
++            Ok(json!({ "result": match args["method"].as_str() {
++                Some("DOM.getDocument") => json!({ "root": { "nodeId": 1 } }),
++                Some("DOM.querySelector") => json!({ "nodeId": 2 }),
++                _ => json!({}),
++            } }))
++        });
++        watch_inspection(1, "", "o");
++        let inspection = Inspection::watching_on(engine, 1);
++        for (dropped, want) in [(0, Value::Null), (3, json!(true))] {
++            crate::control_ops::devtools::route(
++                &json!({ "session": 1, "method": "Page.noise", "dropped": dropped }),
++            );
++            let answer = futures::executor::block_on(styles_in(&inspection, "p", None));
++            let answer = answer.expect("styles");
++            assert_eq!(answer["truncated"], want);
++            let count = (dropped > 0).then(|| json!(dropped));
++            assert_eq!(answer.get("eventsDropped"), count.as_ref());
++        }
++        crate::control_ops::devtools::lose_from_every_inspection();
++        let answer = futures::executor::block_on(styles_in(&inspection, "p", None));
++        let answer = answer.expect("styles");
++        assert_eq!(answer["truncated"], true);
++        assert_eq!(answer.get("eventsDropped"), Some(&Value::Null));
++    }
++
+     #[test]
+     fn stack_traces_match_the_old_apps_resolver() {
+         let cases: Vec<Value> = serde_json::from_str(include_str!("fixtures/stack_traces.json"))
+diff --git a/crates/ardia-app/src/control_ops/logpoints.rs b/crates/ardia-app/src/control_ops/logpoints.rs
+index 64a522bbe60..943e89ebfb3 100644
+--- a/crates/ardia-app/src/control_ops/logpoints.rs
++++ b/crates/ardia-app/src/control_ops/logpoints.rs
+@@ -253,15 +253,11 @@ fn locate(book: &ScriptBook, url: &str, line: i64, column: Option<i64>) -> Optio
+     None
+ }
+ 
+-fn absorb(held: &Held) -> Result<(), ControlError> {
+-    let events = held.inspection.events()?;
+-    let mut book = held.book.lock();
+-    for (method, params) in events {
+-        if method == "Debugger.scriptParsed" {
+-            book.record(&params);
+-        }
+-    }
+-    Ok(())
++async fn absorb(held: &Held) -> Result<(), ControlError> {
++    let record = |params: &Value| held.book.lock().record(params);
++    held.inspection
++        .read_each("Debugger.scriptParsed", record)
++        .await
+ }
+ 
+ fn release(key: &Key, only: &Rc<Held>) {
+@@ -311,7 +307,7 @@ async fn held_for(
+                 .send("Debugger.enable", json!({ "maxScriptsCacheSize": 0 }))
+                 .await?;
+             let _ = timer(SCRIPTS_SETTLE).await;
+-            absorb(&held)
++            absorb(&held).await
+         }
+         .await;
+         if let Err(problem) = prepared {
+@@ -404,7 +400,7 @@ async fn place(
+     if !serving.serving() {
+         return Err(failed(STOPPED));
+     }
+-    absorb(held)?;
++    absorb(held).await?;
+     let found = locate(
+         &held.book.lock(),
+         &request.url,
+@@ -477,6 +473,7 @@ async fn place(
+     answer["bound"] = json!(locations > 0);
+     answer["pending"] = json!(locations == 0);
+     answer["matchedScript"] = json!(matched_script);
++    held.inspection.mark_truncated(&mut answer);
+     Ok(answer)
+ }
+ 
+@@ -656,7 +653,7 @@ fn line(description: &str) -> Value {
+ 
+ pub const METHODS: &[SocketMethod] = &[
+     method! {
+-        "devtools.logpoint", true, Later(logpoint) wait Some(Duration::from_secs(40)), "{id, tab, url, line, column, original, label, bound, pending, matchedScript}",
++        "devtools.logpoint", true, Later(logpoint) wait Some(Duration::from_secs(40)), "{id, tab, url, line, column, original, label, bound, pending, matchedScript, truncated?, eventsDropped?}",
+         "Log an expression each time a line runs, without pausing the page, on a tab the command opened. url is the script's address or an original source path its source map names; the line is mapped through the map. Its console line starts with the answer's label. expression and condition run as the page's own JavaScript where the line runs, with the page's privileges, so they can change page state; keep them to reads. Logpoints end when this connection closes or the tab's inspection session ends",
+         json!({ "type": "object", "properties": {
+             "tab": { "type": "string", "description": "A tab id from windows or tabs.list" },
+@@ -724,4 +721,58 @@ mod tests {
+         assert!(locate(&book, "src/none.ts", 1, None).is_none());
+         book.discard();
+     }
++
++    const SCRIPT: &str = "https://x.test/app.js";
++
++    fn held_with_a_script_to_read() -> Held {
++        let map = format!("data:application/json,{}", "x".repeat(8 << 20));
++        crate::control_ops::devtools::watch_inspection(1, "", "o");
++        crate::control_ops::devtools::route(
++            &json!({ "session": 1, "method": "Debugger.scriptParsed", "params": { "scriptId": "7", "url": SCRIPT, "sourceMapURL": map } }),
++        );
++        Held {
++            inspection: Inspection::watching(1),
++            book: Mutex::new(ScriptBook::default()),
++            logpoints: Mutex::new(Vec::new()),
++            pending: AtomicUsize::new(0),
++        }
++    }
++
++    #[test]
++    fn a_lookup_waits_for_the_scripts_another_call_is_still_reading() {
++        let _scope = crate::control_scope::ControlScope::isolated();
++        let held = held_with_a_script_to_read();
++        let second = async {
++            absorb(&held).await.expect("open");
++            locate(&held.book.lock(), SCRIPT, 3, None).is_some()
++        };
++        let (first, found) =
++            futures::executor::block_on(async { futures::join!(absorb(&held), second) });
++        assert!(first.is_ok());
++        assert!(
++            found,
++            "the second call missed a script the first was still reading"
++        );
++        held.book.lock().discard();
++    }
++
++    #[test]
++    fn scripts_read_after_their_inspection_ended_are_not_kept() {
++        use futures::FutureExt as _;
++        let _scope = crate::control_scope::ControlScope::isolated();
++        let held = held_with_a_script_to_read();
++        let mut reading = Box::pin(absorb(&held).fuse());
++        let done = (&mut reading).now_or_never().is_some();
++        held.book.lock().discard();
++        crate::control_ops::devtools::forget_inspection(1);
++        if !done {
++            let _ = futures::executor::block_on(reading);
++        }
++        let book = held.book.lock();
++        assert!(book.scripts.is_empty());
++        assert_eq!(
++            book.map_bytes, 0,
++            "a closed tab gives its source map room back"
++        );
++    }
+ }
+diff --git a/crates/ardia-app/src/control_ops/perf.rs b/crates/ardia-app/src/control_ops/perf.rs
+index b6b195cef06..178a49083aa 100644
+--- a/crates/ardia-app/src/control_ops/perf.rs
++++ b/crates/ardia-app/src/control_ops/perf.rs
+@@ -238,7 +238,7 @@ fn absorb(
+     batch: Vec<(String, Value)>,
+ ) -> Option<Value> {
+     let mut done = None;
+-    for (method, params) in batch {
++    for (method, mut params) in batch {
+         if method == TRANSPORT_LOSS {
+             *truncated = true;
+             continue;
+@@ -247,10 +247,10 @@ fn absorb(
+             done = Some(params);
+             continue;
+         }
+-        let Some(chunk) = (method == "Tracing.dataCollected")
+-            .then(|| params.get("value").and_then(Value::as_array).cloned())
+-            .flatten()
+-        else {
++        if method != "Tracing.dataCollected" {
++            continue;
++        }
++        let Some(Value::Array(chunk)) = params.get_mut("value").map(Value::take) else {
+             continue;
+         };
+         let room = MAX_TRACE_EVENTS.saturating_sub(events.len());
+@@ -290,12 +290,12 @@ async fn record(
+     if inspection.is_closed() {
+         return Err(failed(SESSION_ENDED));
+     }
+-    absorb(&mut events, &mut truncated, inspection.events()?);
++    absorb(&mut events, &mut truncated, inspection.events().await?);
+     inspection.send("Tracing.end", json!({})).await?;
+     let started = Instant::now();
+     let mut finished = None;
+     while finished.is_none() && started.elapsed() < COMPLETE_TIMEOUT {
+-        let Ok(batch) = inspection.events() else {
++        let Ok(batch) = inspection.events().await else {
+             break;
+         };
+         finished = absorb(&mut events, &mut truncated, batch);
+@@ -408,7 +408,9 @@ fn perf_trace(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
+             fields.insert("complete".into(), json!(recording.complete));
+             fields.extend(finish(result, recording.truncated, params.get("insight")));
+             fields.insert("fieldData".into(), field_data);
+-            Ok(Value::Object(fields))
++            let mut answer = Value::Object(fields);
++            inspection.mark_truncated(&mut answer);
++            Ok(answer)
+         }
+         .await;
+         if outcome.is_err() {
+@@ -424,7 +426,7 @@ fn insight_param() -> Value {
+ 
+ pub const METHODS: &[SocketMethod] = &[
+     method! {
+-        "devtools.perfTrace", false, Later(perf_trace) wait Some(Duration::from_secs(100)), "{tab, durationMs, reloaded, complete, navigation, metrics:{fcp, lcp, ttfb, tbt, inp, cls}, insights:[{id, title, rating, summary, savingsMs, details}], counts, truncated, rating, fieldData}",
++        "devtools.perfTrace", false, Later(perf_trace) wait Some(Duration::from_secs(100)), "{tab, durationMs, reloaded, complete, navigation, metrics:{fcp, lcp, ttfb, tbt, inp, cls}, insights:[{id, title, rating, summary, savingsMs, details}], counts, truncated, eventsDropped?, rating, fieldData}",
+         "Record a performance trace of a tab in its own DevTools session (no emulation or network override of yours is touched) and answer Core Web Vitals with insights: LCP phases, layout-shift culprits, INP phases, long tasks, render-blocking and slow requests. reload needs a tab the command opened",
+         json!({ "type": "object", "properties": {
+             "tab": { "type": "string", "description": "A tab id from windows or tabs.list" },
+@@ -465,6 +467,24 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_trace_that_outgrows_what_is_held_comes_back_truncated_and_complete() {
++        use crate::control_ops::devtools::{inspection_events, route, watch_inspection};
++        let _scope = crate::control_scope::ControlScope::isolated();
++        watch_inspection(1, "", "o");
++        let chunk = json!({ "session": 1, "method": "Tracing.dataCollected", "params": { "value": [{ "name": "x".repeat(15 << 20) }] } });
++        for _ in 0..6 {
++            route(&chunk);
++        }
++        route(&json!({ "session": 1, "method": "Tracing.tracingComplete", "params": {} }));
++        let (mut events, mut truncated) = (Vec::new(), false);
++        let batch = futures::executor::block_on(inspection_events(1)).expect("still open");
++        assert_eq!(batch.last().expect("the loss").1["dropped"], 2);
++        assert!(absorb(&mut events, &mut truncated, batch).is_some());
++        assert_eq!(events.len(), 4);
++        assert!(truncated);
++    }
++
+     fn perf_insight_value(params: &Value) -> Result<Value, String> {
+         let (events, truncated) = trace_events_of(params.get("trace").unwrap_or(&Value::Null));
+         if events.is_empty() {
+diff --git a/crates/ardia-app/src/control_ops/table.rs b/crates/ardia-app/src/control_ops/table.rs
+index d897f638f51..7c6288f0401 100644
+--- a/crates/ardia-app/src/control_ops/table.rs
++++ b/crates/ardia-app/src/control_ops/table.rs
+@@ -183,7 +183,7 @@ mod tests {
+         catalog.sort_all_objects();
+         assert_eq!(
+             format!("{:x}", Sha256::digest(catalog.to_string())),
+-            "4cac88f4df47d9371d1990f17ac1e7fd9996a6e2370330290837e354ccbc1c1c",
++            "57f6e59074416b11465cef20d84f4e361ff7d14c1e240eccf57bebe5e9f762bf",
+             "review changes to the ordered socket catalog and its schemas before updating the digest"
+         );
+     }
+diff --git a/crates/ardia-app/src/counted/guard.rs b/crates/ardia-app/src/counted/guard.rs
+index 1c921884b70..f6916757764 100644
+--- a/crates/ardia-app/src/counted/guard.rs
++++ b/crates/ardia-app/src/counted/guard.rs
+@@ -352,7 +352,6 @@ const REVIEWED_QUEUES: &[(&str, &str)] = &[
+     ("control_doorbell/queue.rs queued", "token-captured"),
+     ("control_events.rs queues", "data"),
+     ("control_ops/devtools.rs CLOSED_UNSEEN", "data"),
+-    ("control_ops/devtools.rs HeldEvents", "data"),
+     ("control_ops/logpoints.rs HELD", "data"),
+     ("coordinator.rs events_ahead", "data"),
+     ("coordinator.rs jobs", "token-captured"),
+@@ -398,6 +397,7 @@ const REVIEWED_QUEUES: &[(&str, &str)] = &[
+     ("control_doorbell.rs senders", "data"),
+     ("control_events.rs held_navigations", "token-captured"),
+     ("control_events.rs pending_replay", "token-captured"),
++    ("control_events/outbox.rs lines", "token-captured"),
+     ("import_run/mod.rs Pending", "data"),
+     ("power_up/mod.rs WORKER", "no-telemetry"),
+     ("recorder/macos.rs PENDING_CLOSE", "data"),
+diff --git a/crates/ardia-app/tests/integration/socket_methods.rs b/crates/ardia-app/tests/integration/socket_methods.rs
+index 27ba6ca527b..a2992bbc981 100644
+--- a/crates/ardia-app/tests/integration/socket_methods.rs
++++ b/crates/ardia-app/tests/integration/socket_methods.rs
+@@ -1123,6 +1123,65 @@ fn logpoint_engine(engine: &MockBrowserEngine) {
+     });
+ }
+ 
++#[test]
++fn an_inspection_that_lost_events_says_its_answer_is_truncated() {
++    const UNKNOWN: i64 = -1;
++    for dropped in [0, 3, UNKNOWN] {
++        let r = running();
++        let tab = r.open(&r.main_window(), "http://127.0.0.1/lossy");
++        logpoint_engine(&r.engine);
++        let engine = r.engine.clone();
++        let emitter = r.engine.clone();
++        engine.set_service_handler("ac_cli_devtools_send", move |_, args| {
++            let result = match args["method"].as_str().unwrap_or_default() {
++                "Audits.enable" | "Debugger.enable" if dropped == UNKNOWN => {
++                    emitter.emit(EngineEvent::EventsDropped {
++                        count: 1,
++                        resync: false,
++                    });
++                    json!({})
++                }
++                "Audits.enable" | "Debugger.enable" => {
++                    emitter.emit(service(
++                        "cliDevTools",
++                        json!({ "session": args["session"], "method": "Page.noise", "params": {}, "dropped": dropped }),
++                    ));
++                    json!({})
++                }
++                "Debugger.setBreakpointByUrl" => json!({ "breakpointId": "bp" }),
++                _ => json!({}),
++            };
++            Ok(json!({ "result": result }))
++        });
++        let replies = r.talk(move |c| {
++            let tab = tab.as_str();
++            [
++                c.call("devtools.issues", json!({ "tab": tab, "waitMs": 200 })),
++                c.call("devtools.logpoint", json!({ "tab": tab, "url": "http://127.0.0.1/app.js", "line": 1, "expression": "1" })),
++            ]
++        });
++        let count = match dropped {
++            0 => None,
++            UNKNOWN => Some(Value::Null),
++            counted => Some(json!(counted)),
++        };
++        let truncated = count.as_ref().map(|_| json!(true));
++        for reply in replies {
++            assert!(reply.get("error").is_none(), "{reply}");
++            assert_eq!(
++                reply["result"].get("truncated"),
++                truncated.as_ref(),
++                "{reply}"
++            );
++            assert_eq!(
++                reply["result"].get("eventsDropped"),
++                count.as_ref(),
++                "{reply}"
++            );
++        }
++    }
++}
++
+ #[test]
+ fn logpoints_end_with_their_inspection_and_free_the_connections_limit() {
+     let r = running();
+@@ -4596,3 +4655,88 @@ fn track_b_socket_methods_forward_delta_network_som_and_act_cleanly() {
+         assert_eq!(err.code, "refused", "{method}");
+     }
+ }
++
++const EVENT_PAD: usize = 900 * 1024;
++
++fn watching(r: &Running, programs: usize) -> Vec<Client> {
++    let path = r.path.clone();
++    r.talk(move |_| {
++        (0..programs)
++            .map(|_| {
++                let mut c = Client::connect(&path);
++                let reply = c.call("subscribe", json!({ "events": ["download.changed"] }));
++                assert!(reply.get("error").is_none(), "{reply}");
++                c
++            })
++            .collect()
++    })
++}
++
++fn say(n: u64) {
++    let data = json!({ "n": n, "pad": "x".repeat(EVENT_PAD) });
++    ardia_app::control_events::emit("download.changed", data);
++}
++
++#[test]
++fn a_program_that_reads_nothing_for_hours_stays_connected_and_learns_what_it_missed() {
++    let r = running();
++    let mut programs = watching(&r, 2);
++    let mut reading = programs.pop().unwrap();
++    let mut paused = programs.pop().unwrap();
++    for n in 0..60 {
++        say(n);
++        let event = reading.next_event();
++        assert_eq!(
++            event["data"]["n"], n,
++            "the paused program costs another nothing"
++        );
++        assert!(event.get("dropped").is_none());
++    }
++    for _ in 0..20 {
++        r.advance(Duration::from_secs(3600));
++        std::thread::sleep(Duration::from_millis(100));
++        paused.writer.write_all(b"\n").expect("still connected");
++    }
++    let (mut next, mut missed) = (0, 0);
++    while next < 60 {
++        let event = paused.next_event();
++        let dropped = event["dropped"].as_u64().unwrap_or(0);
++        assert_eq!(event["data"]["n"], next + dropped, "the count is exact");
++        next += dropped + 1;
++        missed += dropped;
++    }
++    assert!(
++        missed >= 60 - 38,
++        "32 MiB and a line at most waited: {missed}"
++    );
++    say(60);
++    let event = paused.next_event();
++    assert_eq!(event["data"]["n"], 60);
++    assert!(event.get("dropped").is_none(), "each loss is told once");
++    let status = r.talk(move |_| paused.call("status", json!({})));
++    assert!(status.get("error").is_none(), "{status}");
++}
++
++#[test]
++fn a_slow_program_that_keeps_reading_gets_every_event() {
++    use std::io::Read as _;
++    let r = running();
++    let mut slow = watching(&r, 1).pop().unwrap();
++    for n in 0..12 {
++        say(n);
++    }
++    let (mut text, mut lines) = (Vec::new(), 0);
++    let mut piece = vec![0; 64 * 1024];
++    while lines < 12 {
++        let read = slow.reader.read(&mut piece).unwrap();
++        assert!(read > 0, "a program that reads slowly is not cut off");
++        lines += piece[..read].iter().filter(|b| **b == b'\n').count();
++        text.extend_from_slice(&piece[..read]);
++        std::thread::sleep(Duration::from_millis(1));
++    }
++    for (n, line) in String::from_utf8(text).unwrap().lines().enumerate() {
++        let event: Value = serde_json::from_str(line).unwrap();
++        assert_eq!(event["data"]["n"], n);
++        assert!(event.get("dropped").is_none());
++    }
++}
+diff --git a/spec/control-socket.md b/spec/control-socket.md
+index 58dbfee1238..ceb34a21616 100644
+--- a/spec/control-socket.md
++++ b/spec/control-socket.md
+@@ -235,37 +235,20 @@ UI update still happens.
+     list as `{count}` and `truncated: true`;
+   - a decide request that wouldn't fit isn't sent: Ardia goes on as if nobody answered (its default);
+   - an error message is cut to 4 KiB.
+-- **The native queue** (`ControlOutput.swift`, `ControlConnection.swift`) holds three kinds of line per connection:
+-  - replies, and decide messages (requests and cancels, any line starting `{"decide":`): never dropped;
+-  - events: evicted oldest first when a reader falls behind (past 4 MiB or 1,000 waiting events, or to make room for a
+-    reply or decide message). The next event written starts with `"dropped": <n>`. If adding the marker would push
+-    that event over 1 MiB, it goes out unmarked and the count moves to the next event.
+-  - Everything waiting shares 34 MiB (32 pending requests of 1 MiB each, and room), less 64 bytes kept for the marker,
+-    which no reply uses.
+-  - The queue checks the line limit again: an event over 1 MiB is dropped and counted, and a reply over it is replaced
+-    with a `failed` error for the same id.
+-  - A connection is closed only when its own unread replies and decide messages fill the 34 MiB, it sends more than 32
+-    requests without reading, a request line passes 1 MiB or stalls for 30 s, or control is turned off. Ardia doesn't
+-    close it in the middle of a line by choice: it drops what was queued after that line (the replies are reported
+-    unwritten), stops reading, finishes the line within 5 s and then closes. A peer that reads nothing for those 5 s
+-    can see a cut line before the end of the stream; every shipped command reads an end of stream in the middle of a
+-    line as a dropped connection whose outcome is unknown, which is what it is. A write error closes at once.
+-  - A peer that closes only its writing side (it sent its requests and waits) gets only its replies: Ardia stops
+-    reading, drops the events and decide messages still queued (finishing a line only if at least one byte of it was written:
+-    a head that met a full socket with nothing written is dropped too), sends no new ones,
+-    and writes the replies queued and those still being worked out until all are written or 5 s pass, then closes.
+-  - A retiring connection keeps its descriptor and the one line it's finishing (at most 1 MiB) for up to 5 s but
+-    no longer counts against the 16 connections the socket admits, so at most 16 retire at once: a 17th closes the
+-    oldest retiring one at once, which can cut that client's line even during normal serving (a peer retired for
+-    passing the request or queue limits while others are retiring). At worst the socket holds 16 live connections with 34 MiB of queued output each and 16 retiring ones with 1 MiB
+-    each, about 560 MiB. That counts queued bytes; the line being written also holds up to 64 KiB of what already went
+-    out (the queue releases the written prefix every 64 KiB), about 2 MiB more across all 32. An event counts as started, and leaves the 1,000-event count, only once a byte of it is written, and until then
+-    it is evictable like any other: events behind a full socket drop oldest first, blocked head included (a
+-    `dropped` count it already carried goes back to the next marker). Retiring connections already keep only their current line, so there's
+-    no cheap cut left there; lowering the live 34 MiB would cut the 32
+-    pending 1 MiB replies a client may have, which is a protocol change.
+-  - `cli_socket_lines_shrunk` counts replies, events and decide requests that went out shortened.
+-  - Linux has its own queue in `engine/ardiacore-linux` and doesn't have these rules yet; that's an engine change.
++- **What waits for a program** (`control_events/outbox.rs`, the same on macOS, Linux and Windows). Each connection has
++  one queue for its events and decide messages (requests and cancels, any line starting `{"decide":`):
++  - It holds at most 32 MiB and 4,096 events, plus the one line being written. Past that the oldest events are dropped,
++    and the next event written starts with `"dropped": <n>`. If adding the marker would push that event over 1 MiB, it
++    goes out unmarked and the count moves to the next event.
++  - A queued decide message is never dropped. A decide request that doesn't fit even without the events isn't sent:
++    Ardia goes on as if nobody answered.
++  - Replies don't use this queue. The thread that worked one out writes it: at most 32 at once on macOS and Linux, one
++    on Windows.
++  - Each connection has its own writer, so one program that doesn't read never holds up another or the app.
++- **A program that stops reading stays connected**, for as long as it likes: paused in a debugger, stopped with Ctrl-Z or
++  just busy. When it reads again it gets the newest events that were kept and the number of those that weren't.
++- `cli_socket_lines_shrunk` counts replies, events and decide requests that went out shortened, and `cli_events_dropped`
++  the events a full queue dropped.
+ - **Telemetry.** Each call counts once in its method family (`cli_socket_calls_<family>`) and once in
+   `cli_socket_call_failures` when it answers an error: counts only, never which method's params
+   (`state/telemetry/cliCounts.ts`).
+@@ -1140,6 +1123,21 @@ opening; once it starts closing it refuses new commands and waits for the ones i
+ breakpoints, ends its trace and disables only the domains it enabled. Each trace is recorded into a buffer owned by
+ that call and analysed into a model built for that call, so nothing carries over from one trace to the next.
+ 
++**Limits.** The app holds at most 64 MiB of an inspection's events, as JSON text, and 20,000 of them until the method
++reads them. Past that new events are dropped, except the one that ends a trace. A method whose events were dropped, there
++or in the engine, answers `truncated: true` and `eventsDropped` with how many, since its inspection opened (`perfTrace`
++always has `truncated`; everything else is added only then).
++
++- `eventsDropped` counts DevTools events. One `Tracing.dataCollected` event holds many trace entries.
++- It adds up what this limit dropped, what the engine says it dropped, and events the engine cut because they were over
++  16 MiB. Each is counted once.
++- It's `null` when some may be gone but the number can't be known. Either Ardia's queue for all engine events overflowed,
++  or on Windows and Linux a single event was still over 16 MiB when it reached the app. Neither tells which session lost
++  any, so every open inspection says so.
++- Not included: what the engine dropped after the last event it sent.
++- `perfTrace` can answer `truncated: true` without `eventsDropped`: Chromium's own trace buffer was full, or the trace had
++  more than 1,000,000 entries.
++
+ **Field data is opt-in.** `includeFieldData: true` with your `fieldDataKey` asks the public field-data service for
+ real-user metrics of the traced page's origin, read from the tab after the trace ends: only the origin, never a path or
+ query. When the trace has no page load to tie it to (record with `reload`), or the page changed origin during the trace, `fieldData` is `{skipped}` instead. Nothing is sent without it,
+@@ -1148,9 +1146,10 @@ and never for a private window's page.
+ **Engine.** The tab-reading methods run on the engine's event-capable sessions (`engine.cliDevToolsOpen` with
+ `scope: "inspect"`, `ac_cli_devtools_sessions.cc`, #4055): a separate DevTools client per session that never shares or
+ resets another client's overrides, sends only the same `INSPECTION_METHODS` list again in the engine (an inspect session
+-refuses anything else and any child `sessionId`), and pushes the tab's events back (`engine.cliDevTools`; trace chunks up
+-to 16 MiB). On Windows, whose engine has no such session yet, they answer `failed` with "This Ardia can't open a DevTools
+-inspection session on a tab yet." Ardia's app makes no request for a source map: React Native's `fetch` follows
++refuses anything else and any child `sessionId`), and pushes the tab's events back (`engine.cliDevTools`; events up to
++16 MiB arrive whole on every OS). A tab with no live page, such as a sleeping one, has nothing to attach to:
++`perfTrace`, `issues`, `styles` and `logpoint` then answer `failed` with "This Ardia can't open a DevTools inspection
++session on a tab yet.", on every OS. Ardia's app makes no request for a source map: React Native's `fetch` follows
+ redirects and buffers whole bodies, so it can't enforce the limits such a fetch needs.
+ 
+ **Why not the DevTools frontend's own trace engine.** `third_party/devtools-frontend`'s `models/trace` handlers and
+diff --git a/tools/lint-rules/rules/control-lines-without-byte-limit.yml b/tools/lint-rules/rules/control-lines-without-byte-limit.yml
+new file mode 100644
+index 00000000000..a99c3d8e814
+--- /dev/null
++++ b/tools/lint-rules/rules/control-lines-without-byte-limit.yml
+@@ -0,0 +1,33 @@
++id: control-lines-without-byte-limit
++language: rust
++severity: error
++message: "A channel or list here is limited by count only, and one line can be 1 MiB. Send lines through control_events/outbox.rs, which also limits bytes and tells the program what it missed."
++files:
++  - crates/ardia-app/src/control_events.rs
++  - crates/ardia-app/src/control_events/**/*.rs
++  - crates/ardia-app/src/ipc/unix/connection.rs
++  - crates/ardia-app/src/ipc_pipe.rs
++  - crates/ardia-app/src/ipc_pipe_io.rs
++rule:
++  all:
++    - any:
++        - kind: struct_item
++          has:
++            stopBy: end
++            kind: field_declaration
++            has:
++              field: type
++              regex: '\bVecDeque<|\bVec<\s*(\w+::)*(String|Counted<|Waiting)'
++          not:
++            has:
++              stopBy: end
++              kind: field_declaration
++              has:
++                field: name
++                regex: '^bytes$'
++        - kind: call_expression
++          has:
++            field: function
++            regex: '(^|::)(channel|sync_channel|unbounded)(::<.*>)?$'
++    - not:
++        matches: in-test-code
+diff --git a/tools/lint-rules/rules/control-queue-without-byte-limit.yml b/tools/lint-rules/rules/control-queue-without-byte-limit.yml
+new file mode 100644
+index 00000000000..afcf408f91a
+--- /dev/null
++++ b/tools/lint-rules/rules/control-queue-without-byte-limit.yml
+@@ -0,0 +1,34 @@
++id: control-queue-without-byte-limit
++language: rust
++severity: error
++message: "Limit what waits for a program by bytes as well as by count: one event can be megabytes. Keep a bytes field beside the list, check it before adding, and report what was dropped (devtools/held.rs)."
++files:
++  - crates/ardia-app/src/control_ops/devtools.rs
++  - crates/ardia-app/src/control_ops/devtools/**/*.rs
++rule:
++  all:
++    - any:
++        - kind: struct_item
++          has:
++            stopBy: end
++            kind: field_declaration
++            has:
++              field: type
++              regex: '\b(Vec|VecDeque)<\s*[(A-Z]'
++          not:
++            has:
++              stopBy: end
++              kind: field_declaration
++              has:
++                field: name
++                regex: '^bytes$'
++        - kind: call_expression
++          has:
++            field: function
++            regex: '(^|::)(channel|sync_channel|unbounded)(::<.*>)?$'
++          not:
++            has:
++              field: function
++              regex: '(^|::)oneshot::channel'
++    - not:
++        matches: in-test-code
+diff --git a/tools/lint-rules/rules/parse-under-inspection-lock.yml b/tools/lint-rules/rules/parse-under-inspection-lock.yml
+new file mode 100644
+index 00000000000..8b7aa1f27c3
+--- /dev/null
++++ b/tools/lint-rules/rules/parse-under-inspection-lock.yml
+@@ -0,0 +1,23 @@
++id: parse-under-inspection-lock
++language: rust
++severity: error
++message: "The events pump needs this lock for every DevTools event. Only move events out inside with_inspecting (HeldEvents::take), and read them after it returns."
++files:
++  - crates/ardia-app/src/control_ops/devtools.rs
++  - crates/ardia-app/src/control_ops/devtools/**/*.rs
++rule:
++  all:
++    - kind: call_expression
++      any:
++        - has:
++            field: function
++            regex: '^(serde_json::from_\w+|parsed|([\w:]+::)?block_on)$'
++        - has:
++            field: function
++            regex: '\.(read|read_with|parse|join|recv)$'
++    - inside:
++        stopBy: end
++        kind: call_expression
++        has:
++          field: function
++          regex: '^([\w:]+::)?with_inspecting$'
+diff --git a/tools/lint-rules/tests/control-lines-without-byte-limit-test.yml b/tools/lint-rules/tests/control-lines-without-byte-limit-test.yml
+new file mode 100644
+index 00000000000..24700e69a73
+--- /dev/null
++++ b/tools/lint-rules/tests/control-lines-without-byte-limit-test.yml
+@@ -0,0 +1,9 @@
++id: control-lines-without-byte-limit
++valid:
++  - 'struct Held { lines: VecDeque<Waiting>, events: usize, bytes: usize, dropped: u64 }'
++  - 'struct Book { queues: HashMap<u64, Queue>, window_order: Arc<Vec<WindowId>> }'
++invalid:
++  - 'struct Held { lines: VecDeque<Waiting>, events: usize }'
++  - 'struct Queue { lines: Mutex<Vec<crate::counted::Counted<String>>> }'
++  - 'fn queue_for() { let (sender, receiver) = sync_channel::<crate::counted::Counted<String>>(QUEUE); }'
++  - 'fn queue_for() { let (sender, receiver) = std::sync::mpsc::channel(); }'
+diff --git a/tools/lint-rules/tests/control-queue-without-byte-limit-test.yml b/tools/lint-rules/tests/control-queue-without-byte-limit-test.yml
+new file mode 100644
+index 00000000000..8208660fe0c
+--- /dev/null
++++ b/tools/lint-rules/tests/control-queue-without-byte-limit-test.yml
+@@ -0,0 +1,11 @@
++id: control-queue-without-byte-limit
++valid:
++  - 'struct HeldEvents { limits: Limits, events: Vec<HeldEvent>, bytes: usize, lost: bool }'
++  - 'struct Watched { profile: String, events: HeldEvents }'
++  - 'struct Room { text: Vec<u8>, left: usize }'
++  - 'fn read() { let (send, receive) = futures::channel::oneshot::channel(); }'
++invalid:
++  - 'struct Watched { profile: String, events: Vec<(String, Value)> }'
++  - 'struct Queue { lines: Mutex<VecDeque<String>>, count: usize }'
++  - 'fn queue() { let (sender, receiver) = sync_channel::<Counted<String>>(1024); }'
++  - 'fn queue() { let (sender, receiver) = futures::channel::mpsc::channel(8); }'
+diff --git a/tools/lint-rules/tests/parse-under-inspection-lock-test.yml b/tools/lint-rules/tests/parse-under-inspection-lock-test.yml
+new file mode 100644
+index 00000000000..94160bc8b6b
+--- /dev/null
++++ b/tools/lint-rules/tests/parse-under-inspection-lock-test.yml
+@@ -0,0 +1,9 @@
++id: parse-under-inspection-lock
++valid:
++  - 'fn f() { let taken = with_inspecting(|book| book.get_mut(&1).map(|w| w.events.take())); }'
++  - 'async fn f(taken: Taken) { taken.read().await; }'
++  - 'fn f() { with_inspecting(|book| book.remove(&1)); }'
++invalid:
++  - 'fn f() { with_inspecting(|book| parsed(book.take())); }'
++  - 'fn f() { with_inspecting(|book| { let v: Value = serde_json::from_str(&book.text).unwrap(); v }); }'
++  - 'fn f() { with_inspecting(|book| futures::executor::block_on(book.take().read())); }'
