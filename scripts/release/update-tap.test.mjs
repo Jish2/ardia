@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { SCRATCH_GIT_CONFIG } from "../lib/scratch-git.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const updateTap = join(root, ".claude/skills/release/scripts/update-tap.sh");
@@ -105,7 +106,7 @@ printf '%s' "$STUB_RELEASE" | jq -r "$query"
 
 const hermeticGit = (work) => ({
   ...gitIdentity,
-  GIT_CONFIG_GLOBAL: join(work, "gitconfig"),
+  GIT_CONFIG_GLOBAL: SCRATCH_GIT_CONFIG,
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_CONFIG_COUNT: "1",
   GIT_CONFIG_KEY_0: `url.file://${join(work, "tap.git")}.insteadOf`,
@@ -113,7 +114,7 @@ const hermeticGit = (work) => ({
 });
 
 function git(cwd, ...args) {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, ...gitIdentity, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
+  const result = spawnSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, ...gitIdentity, GIT_CONFIG_GLOBAL: SCRATCH_GIT_CONFIG, GIT_CONFIG_NOSYSTEM: "1" } });
   assert.equal(result.status, 0, `git ${args.join(" ")}: ${result.stderr}`);
   return result.stdout.trim();
 }
@@ -132,7 +133,6 @@ function tapWith(t, files) {
   writeFileSync(join(work, "bin/gh"), gh);
   chmodSync(join(work, "bin/gh"), 0o755);
   mkdirSync(join(work, "dist"));
-  writeFileSync(join(work, "gitconfig"), "");
   return work;
 }
 

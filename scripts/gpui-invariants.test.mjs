@@ -5542,7 +5542,7 @@ function checkDesktopRestart(source) {
   assert.match(body(`${app}/boot.rs`, "hosted_coordinator"), /RelaunchTarget::current\(/);
   assert.match(body(`${app}/page_overlays.rs`, "page_overlay_of"), /\*can_restart\s*=\s*bridge\.relaunch\.is_some\(\)/);
   assert.match(body(`${ui}/window/page_overlays.rs`, "crashed_page"), /LaunchFailed\s*\{\s*can_restart:\s*true\s*\}[\s\S]*"Restart Ardia"/);
-  assert.match(body(`${app}/boot/shutdown.rs`, "shut_down_or_exit"), /relaunch::if_chosen\(/);
+  assert.match(body(`${app}/boot/shutdown.rs`, "shut_down_or_exit"), /shut_down_then\(coordinator, budget, crate::relaunch::chosen\)/);
   const hosted = `${app}/hosted_desktop/mod.rs`;
   assert.match(body(hosted, "next_start"), /relaunch::chosen\(/);
   for (const [path, name] of [["relaunch/mod", "chosen"], ["windows_updates/blocks", "reopen_after_refused_install"]]) {
@@ -5550,9 +5550,13 @@ function checkDesktopRestart(source) {
     assert.doesNotMatch(body(`${app}/${path}.rs`, name), /\.start\(\)/, "a restart that hangs after everything is saved must not keep Ardia open (#14494)");
   }
   assert.match(body(hosted, "let_go"), /let_go_then\(hosted, next_start\)/);
-  assert.match(body(hosted, "let_go_then"), /choose_next\([\s\S]*save_profile_then_settings\([\s\S]*if drained \{[\s\S]*next\.take\(\)/,
-    "the restart and the update installer start only once everything is saved (#14494)");
-  assert.doesNotMatch(body(hosted, "let_go_then"), /if_chosen\(|install_after_saving\(/, "the restart and the update installer start only once everything is saved (#14494)");
+  const order = "the restart and the update installer start only once everything is saved (#14494, #14518)";
+  for (const [path, name, saves] of [[hosted, "let_go_then", "save_profile_then_settings"], [`${app}/boot/shutdown.rs`, "shut_down_then", "drain_profile_writers_by"]]) {
+    const quit = body(path, name);
+    assert.match(quit, new RegExp(`NextStart::note\\([\\s\\S]*choose_next\\([\\s\\S]*${saves}\\([\\s\\S]*next\\.start_if_saved\\(drained\\)`), order);
+    assert.doesNotMatch(quit, /relaunch::|install_after_saving\(|start_at_quit\(/, order);
+  }
+  assert.match(body(`${app}/next_start.rs`, "start_if_saved"), /\.filter\(\|_\| saved\)/, order);
   for (const path of rust(app)) {
     const code = production(source(path));
     if (code.includes("RelaunchTarget")) {
@@ -5576,9 +5580,14 @@ test("desktop restart follows the shared target and has no private launchers", (
   assert.throws(() => checkDesktopRestart((path) => path === `${app}/boot.rs`
     ? `${read(path)}\nfn restart() { RelaunchTarget::new(program, dir, false, false, &Default::default()); }`
     : read(path)), /current restart target/);
-  assert.throws(() => checkDesktopRestart((path) => path === `${app}/hosted_desktop/mod.rs`
-    ? read(path).replace("let LastSaves {\n        drained,", "crate::relaunch::if_chosen(&coordinator);\n    let LastSaves {\n        drained,")
-    : read(path)), /only once everything is saved/);
+  for (const [file, saves] of [["hosted_desktop/mod", "let LastSaves {\n        drained,"], ["boot/shutdown", "let drained = drain_profile_writers_by("]]) {
+    for (const [from, to] of [
+      [saves, `if let Some(start) = crate::relaunch::chosen(&coordinator) { start(); }\n    ${saves}`],
+      ["next.start_if_saved(drained)", "next.start_if_saved(true)"],
+    ]) {
+      assert.throws(() => checkDesktopRestart((path) => path === `${app}/${file}.rs` ? read(path).replace(from, () => to) : read(path)), /only once everything is saved/, `${file}: ${to}`);
+    }
+  }
   const card = `${ui}/window/page_overlays.rs`;
   assert.throws(() => checkDesktopRestart((path) => path === card
     ? read(path).replace("if gone ==", 'if cfg!(target_os = "macos") && gone ==')
@@ -5834,6 +5843,15 @@ test("every parking queue the watchdog ages holds an ardia_profile gate for each
   assert.doesNotMatch(read("crates/ardia-webkit/src/content_rules/macos.rs"), /pub use mac::\{[^}]*\bwhen_ready\b/, "content rule waiters reach the engine only through the gated when_ready");
 });
 
+test("the freeze watcher counts awake time, never the raw clock", () => {
+  const raw = (text) => production(text).match(/(?<!turn_)\bnow_ns\(\)/g) ?? [];
+  for (const path of ["crates/ardia-profile/src/freeze/watch.rs", "crates/ardia-profile/src/freeze/watch/worker.rs"]) {
+    const text = read(path);
+    assert.deepEqual(raw(text), [], `${path} uses record::turn_now_ns, which leaves out time the machine slept`);
+    assert.equal(raw(text.replace("turn_now_ns()", "now_ns()")).length, 1);
+  }
+});
+
 test("private windows register dead-click watching, not only regular ones", () => {
   const sites = [
     ["crates/ardia-ui/src/lib.rs", "open_browser_window"],
@@ -5989,7 +6007,7 @@ test("perf_memory's CPU share and perf_launch's marks come from one shared build
     ["crates/ardia-app/src/boot.rs", "launch", /launch_journey::mark_startup\(\)/],
     ["crates/ardia-app/src/hosted_desktop/mod.rs", "prepare_profile", /launch_journey::mark_startup\(\)/],
     ["crates/ardia-app/src/boot.rs", "run_standalone", /telemetry_events::mark_engine_started\(\)/],
-    ["crates/ardia-app/src/hosted_desktop/mod.rs", "start", /telemetry_events::mark_engine_started\(\)/],
+    ["crates/ardia-app/src/hosted_desktop/mod.rs", "boot", /telemetry_events::mark_engine_started\(\)/],
   ];
   for (const [path, name, mark] of entries) {
     const body = functionBody(production(read(path)), name) ?? "";
@@ -5999,7 +6017,7 @@ test("perf_memory's CPU share and perf_launch's marks come from one shared build
   const at = (call) => prepare.search(call);
   const marked = at(/launch_journey::mark_startup\(\)/);
   assert.ok(at(/other_app_holding\(/) >= 0 && at(/other_app_holding\(/) < marked, "the hosted startup mark follows the instance claim and the other-app check, as boot::launch's does");
-  for (const later of [/adopt::decide\(/, /take_adoption\(/, /import_for_start\(/]) {
+  for (const later of [/adopt::decide\(/, /take_adoption_or_ask\(/, /import_for_start\(/]) {
     assert.ok(at(later) > marked, `the hosted startup mark comes before ${later.source.replace(/\\/g, "")}, which macOS leaves out of startup_ms`);
   }
   const start = functionBody(production(read("crates/ardia-app-host/src/platform.rs")), "start") ?? "";
@@ -6012,11 +6030,11 @@ function checkProfiledLaunches(source) {
     assert.ok(code, `${path} needs ${name}`);
     return code;
   };
-  for (const [path, name] of [[`${app}/boot.rs`, "launch"], [`${app}/hosted_desktop/mod.rs`, "start"]]) {
+  for (const [path, name] of [[`${app}/boot.rs`, "launch"], [`${app}/hosted_desktop/mod.rs`, "boot"]]) {
     assert.match(body(path, name), /\bprofiling::start\s*\(/, `${path}::${name} must start profiling, or that launch never sends app_freeze or perf_gpui (#12391)`);
   }
-  const profileOwned = (code, claim) => code.search(claim) >= 0 && code.search(claim) < code.search(/\bprofiling::start\s*\(/);
-  assert.ok(profileOwned(body(`${app}/boot.rs`, "launch"), /instance::claim\(/) && profileOwned(body(`${app}/hosted_desktop/mod.rs`, "start"), /prepare_profile\(/)
+  const profileOwned = (code, claim, starts = /\bprofiling::start\s*\(/) => code.search(claim) >= 0 && code.search(claim) < code.search(starts);
+  assert.ok(profileOwned(body(`${app}/boot.rs`, "launch"), /instance::claim\(/) && profileOwned(body(`${app}/hosted_desktop/mod.rs`, "start"), /prepare_profile\(/, /\bboot\(/)
     && /instance::claim\(/.test(body(`${app}/hosted_desktop/mod.rs`, "prepare_profile")), "profiling must start after the instance lock is held, or a second instance sends and erases the running one's freeze note");
   const quit = body(`${app}/boot/shutdown.rs`, "persist_and_stop_by");
   assert.ok(quit.search(/profiling::stop\(/) >= 0 && quit.search(/profiling::stop\(/) < quit.lastIndexOf("done.send("), "a quit must stop profiling before it lets the process end, or a slow clean quit leaves a freeze note");
@@ -6465,4 +6483,13 @@ test("a message in a sheet is announced to screen readers, never only drawn", ()
   const drawn = files("crates/ardia-ui/src", (path) => path.endsWith(".rs") && !path.endsWith("primitives/sheets.rs"))
     .filter((path) => /\bsheet_note\(\s*(?!p\.text_secondary\))/.test(read(path)));
   assert.deepEqual(drawn, [], "use sheet_message");
+});
+
+test("the app renames the very file in which Windows' launch guard counts starts, and the guard reads a missing one as 0", () => {
+  const guard = read("scripts/windows/engine/src/ardia/win/launch_guard.cc");
+  const app = read("crates/ardia-state/src/launch_rescue/sign_out.rs");
+  const counted = guard.match(/kStartsFile\[\] = L"([^"]+)"/)?.[1];
+  assert.ok(counted, "launch_guard.cc names no file for its count");
+  assert.equal(app.match(/UNFINISHED_STARTS: &str = "([^"]+)"/)?.[1], counted);
+  assert.match(guard, /int ReadUnfinishedStarts\([^)]*\) \{\s*FILE\* file = nullptr;\s*if \(_wfopen_s\(&file, path\.c_str\(\), L"rb"\) != 0 \|\| !file\) \{\s*return 0;/);
 });

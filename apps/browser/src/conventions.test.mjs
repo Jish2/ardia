@@ -1256,7 +1256,7 @@ if (ARGS.includes("--expired")) {
     put(repo, BASELINE_PATH, `${JSON.stringify({ comments: { "apps/browser/src/state/hello/hello.ts": 1 } })}\n`);
     put(repo, "apps/browser/src/state/hello/hello.ts", "export const a = 1;\n// a known note\n");
     const gitIn = (dir, ...args) => {
-      const result = spawnSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false", ...args], { encoding: "utf8" });
+      const result = spawnSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgSign=false", "-c", "maintenance.auto=false", "-c", "tag.gpgSign=false", ...args], { encoding: "utf8" });
       assert.equal(result.status, 0, `git ${args.join(" ")}: ${result.stderr}`);
     };
     gitIn(repo, "init", "-q");
@@ -1310,7 +1310,7 @@ if (ARGS.includes("--expired")) {
     try {
       const tabbed = "apps/browser/src/state/hello/a\tb.ts";
       writeFileSync(posix.join(repo, tabbed), "export const a = 1;\n// a stray note\n");
-      const gitIn = (...args) => spawnSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgSign=false", ...args], { encoding: "utf8" });
+      const gitIn = (...args) => spawnSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgSign=false", "-c", "maintenance.auto=false", ...args], { encoding: "utf8" });
       assert.equal(gitIn("add", "-A").status, 0);
       assert.equal(gitIn("commit", "-q", "-m", "tabbed").status, 0);
       const result = run("--report", "--commit", "HEAD", "--repo", repo, "--only", tabbed);
@@ -1382,7 +1382,7 @@ if (ARGS.includes("--expired")) {
     ]);
     const sparse = mkdtempSync(posix.join(tmpdir(), "conventions-sparse-"));
     try {
-      const gitIn = (...args) => spawnSync("git", ["-C", sparse, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgSign=false", ...args], { encoding: "utf8" });
+      const gitIn = (...args) => spawnSync("git", ["-C", sparse, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgSign=false", "-c", "maintenance.auto=false", ...args], { encoding: "utf8" });
       assert.equal(gitIn("init", "-q").status, 0);
       mkdirSync(posix.join(sparse, "apps/site/public/release-videos"), { recursive: true });
       writeFileSync(posix.join(sparse, "apps/site/public/release-videos/kept.mp4"), "x");

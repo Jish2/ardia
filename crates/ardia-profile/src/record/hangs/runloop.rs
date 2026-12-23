@@ -7,11 +7,13 @@ use crate::freeze;
 use crate::names::{FrameMetric, FrameSlot, Span};
 use crate::record::{
     CULPRIT, CULPRIT_US, Culprit, Deciding, INPUT_WAIT_NS, LABELS, LAST_ACTION, LAST_DONE,
-    LAST_INPUT_NS, PERIOD_STARTED_NS, SPANS, began_in_period, current_period, current_span,
+    LAST_INPUT_NS, PERIOD_STARTED_NS, SLEPT_BEFORE_LAST_DONE_NS, SPANS, began_in_period,
+    current_period, current_span,
 };
 
 use super::{
-    BUSY_SINCE_NS, HANGS, Hang, Hangs, LONGEST_PAUSE_US, REPORTED_UNTIL_NS, STALL_FLOOR_US, stall,
+    BUSY_SINCE_NS, HANGS, Hang, Hangs, LONGEST_PAUSE_US, REPORTED_UNTIL_NS, STALL_FLOOR_US, awake,
+    stall,
 };
 
 pub const MAX_STILL_BUSY_EVENTS: usize = 2;
@@ -56,6 +58,7 @@ fn label(index: u32) -> Option<&'static str> {
 
 pub(crate) fn main_busy_began_reading(clock: impl FnOnce() -> u64, after: impl FnOnce(u64) -> u64) {
     let period = current_period();
+    awake::turn_began();
     let at_ns = clock();
     INPUT_WAIT_NS.store(0, Relaxed);
     take_culprit();
@@ -93,7 +96,8 @@ pub(crate) fn main_busy_ended(at_ns: u64) {
         take_culprit();
         return;
     }
-    let us = (at_ns - since) / 1_000;
+    let slept_ns = awake::slept_this_turn_ns().min(at_ns - since);
+    let us = (at_ns - since - slept_ns) / 1_000;
     let period = BUSY_PERIOD.load(Relaxed);
     if let Some(_deciding) = Deciding::begin()
         && began_in_period(since, period)
@@ -104,6 +108,15 @@ pub(crate) fn main_busy_ended(at_ns: u64) {
         LONGEST_PAUSE_US.fetch_max(us, Relaxed);
     }
     if us < STALL_FLOOR_US || since < REPORTED_UNTIL_NS.load(Relaxed) {
+        if slept_ns != 0
+            && let Ok(mut hangs) = HANGS.lock()
+        {
+            let noted = hangs.stuck.take().is_some();
+            drop(hangs);
+            if noted {
+                crate::wake_reporter();
+            }
+        }
         if CULPRIT_US.load(Relaxed) != 0 {
             take_culprit();
         }
@@ -113,7 +126,7 @@ pub(crate) fn main_busy_ended(at_ns: u64) {
         .map(Culprit::name)
         .or_else(|| current_span().map(Span::name))
         .unwrap_or("unattributed");
-    stall(since, us, culprit, Some(period));
+    stall(since, us, slept_ns, culprit, Some(period));
 }
 
 pub(crate) fn main_still_busy(since_ns: u64, now_ns: u64, captured: freeze::Captured) {
@@ -167,7 +180,7 @@ fn keep_ongoing(
         ongoing: true,
         ..Hang::default()
     };
-    attribute(&mut hang);
+    attribute(&mut hang, awake::slept_this_turn_ns());
     let Some(deciding) = Deciding::begin() else {
         return;
     };
@@ -199,14 +212,19 @@ fn this_period(raw: u64, period_started_ms: u64) -> (Option<Culprit>, u64) {
     }
 }
 
-pub(super) fn attribute(hang: &mut Hang) {
+pub(super) fn attribute(hang: &mut Hang, slept_ns: u64) {
     let period_started_ns = PERIOD_STARTED_NS.load(Relaxed);
     let period_started_ms = period_started_ns / 1_000_000;
     let start_ms = hang.at_ns / 1_000_000;
-    let end_ms = hang.at_ns.saturating_add(hang.us.saturating_mul(1_000)) / 1_000_000;
+    let awake_until_ns = hang.at_ns.saturating_add(hang.us.saturating_mul(1_000));
+    let end_ms = awake_until_ns.saturating_add(slept_ns) / 1_000_000;
     let (done, done_ms) = this_period(LAST_DONE.load(Relaxed), period_started_ms);
     hang.last_activity = done.map_or("none", Culprit::name);
-    hang.unmeasured_ms = unmeasured_tail_ms(start_ms, end_ms, done.map(|_| done_ms));
+    let tail_ms = unmeasured_tail_ms(start_ms, end_ms, done.map(|_| done_ms));
+    let slept_in_tail_ns = done.map_or(slept_ns, |_| {
+        awake::slept_since_ns(SLEPT_BEFORE_LAST_DONE_NS.load(Relaxed)).min(slept_ns)
+    });
+    hang.unmeasured_ms = tail_ms.saturating_sub(slept_in_tail_ns / 1_000_000);
     let (action, action_ms) = this_period(LAST_ACTION.load(Relaxed), period_started_ms);
     hang.last_action = action.map_or("none", Culprit::name);
     hang.last_action_ago_ms = action.map(|_| start_ms.saturating_sub(action_ms));

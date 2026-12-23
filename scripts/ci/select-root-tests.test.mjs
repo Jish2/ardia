@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { chooseShards, fileWeight, globToRegExp, namedPaths, namesFile, partitionFiles, readRootTestGlobs, scopedTestFiles, selectGlobs, shardOnePenalty, skipExpected } from "./select-root-tests.mjs";
 import { requirePackage } from "../lib/packages.cjs";
+import "../lib/scratch-git.mjs";
 
 const YAML = requirePackage("yaml");
 

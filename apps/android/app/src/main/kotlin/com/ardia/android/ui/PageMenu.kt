@@ -124,7 +124,7 @@ fun PageMenuSheet(browser: Browser, tab: Tab, page: Page?) {
     var pane by remember { mutableStateOf(PageMenuPane.Main) }
     var askingTranslate by remember { mutableStateOf(false) }
     val isWeb = com.ardia.browser.BrowserUrl.isWeb(url)
-    val readingList = rememberReadingList(browser, url, state.title.ifBlank { tab.title }, tab.isPrivate)
+    val readingList = rememberReadingList(browser, url, tab.isPrivate)
     val (hiddenHost, hiddenCount) = rememberHiddenCount(browser, url)
     val translate = { dismiss { TranslationConsent.translate(context, page, url, tab.isPrivate) } }
     ModalBottomSheet(
@@ -214,7 +214,7 @@ fun PageMenuSheet(browser: Browser, tab: Tab, page: Page?) {
                     }
                 }
                 MenuGroup {
-                    item { MenuRow(ArdiaSymbols.plus, if (tab.isPrivate) "New Incognito Tab" else "New Tab") { dismiss(browser::newTab) } }
+                    item { MenuRow(ArdiaSymbols.plus, if (tab.isPrivate) "New Incognito Tab" else "New Tab") { dismiss { browser.newTabLike(tab) } } }
                     if (!tab.isPrivate) item { MenuRow(ArdiaSymbols.eyes, "New Incognito Tab") { dismiss(browser::newIncognitoTab) } }
                     if (page != null && TranslationConsent.offered(url)) {
                         item {
@@ -229,7 +229,7 @@ fun PageMenuSheet(browser: Browser, tab: Tab, page: Page?) {
                                 ArdiaSymbols.eyeglasses,
                                 if (readingList.saved == true) PageMenuWords.REMOVE_READING else PageMenuWords.ADD_READING,
                                 enabled = readingList.saved != null,
-                            ) { readingList.toggle { feedback = it } }
+                            ) { readingList.toggle(state.title) { feedback = it } }
                         }
                     }
                     if (page != null && hiddenHost != null) {
@@ -247,7 +247,7 @@ fun PageMenuSheet(browser: Browser, tab: Tab, page: Page?) {
                         item {
                             MenuRow(ArdiaSymbols.printer, PageMenuWords.PRINT) {
                                 dismiss {
-                                    if (!printPage(context, page, url, state.title.ifBlank { tab.title })) {
+                                    if (!printPage(context, page, url, state.title)) {
                                         browser.notice(PageMenuWords.PRINT_UNAVAILABLE)
                                     }
                                 }
@@ -258,7 +258,7 @@ fun PageMenuSheet(browser: Browser, tab: Tab, page: Page?) {
                         item {
                             MenuRow(ArdiaSymbols.appsIphoneBadgePlus, PageMenuWords.ADD_TO_HOME_SCREEN) {
                                 dismiss {
-                                    if (!pinPageToHomeScreen(context, page, url, state.title.ifBlank { tab.title })) {
+                                    if (!pinPageToHomeScreen(context, page, url, state.title)) {
                                         browser.notice(PageMenuWords.SHORTCUT_UNAVAILABLE)
                                     }
                                 }
@@ -266,7 +266,7 @@ fun PageMenuSheet(browser: Browser, tab: Tab, page: Page?) {
                         }
                     }
                     item { MenuRow(ArdiaSymbols.arrowUpForwardAppFill, "Open in App") { dismiss { browser.openExternally(url) } } }
-                    sendToDeviceRows(browser, tab, url, state.title.ifBlank { tab.title }, sendTargets, dismiss)
+                    sendToDeviceRows(browser, tab, url, state.title, sendTargets, dismiss)
                     readingMenuRows(browser.reading, page, readingMenu, dismiss)
                     if (isWeb) item { NavRow(ArdiaSymbols.info, PageMenuWords.SITE_SETTINGS) { pane = PageMenuPane.Site } }
                 }

@@ -4888,7 +4888,7 @@ class ScopeTest(unittest.TestCase):
         crate = "crates/ardia-app-host"
         harness = f"{crate}/tests/fake_engine"
         adapters = {f"{harness}/{os}.rs": {os} for os in ("linux", "windows")}
-        paths = [f"{harness}/main.rs", f"{harness}/hosted.rs", f"{harness}/unsupported.rs", *adapters]
+        paths = [f"{harness}/main.rs", f"{harness}/hosted.rs", f"{harness}/first_start.rs", f"{harness}/unsupported.rs", *adapters]
         sources = {path: (gpui.REPO / path).read_text() for path in paths}
         reached = self.planner.module_allowed_os("HEAD", crate, paths, self.planner.brace_end, contents=sources)
         for path, expected in adapters.items():

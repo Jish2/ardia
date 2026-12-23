@@ -28,7 +28,7 @@ function world(changes = {}) {
     main: MAIN, head: MAIN, mainVersion: V5, mainBuild: 171, published: [V4], pulls: [], runs: [], gpui: { id: 5, status: "completed", sha: MAIN },
     keys: "published", artifacts: [{ id: 900, expired: false }], jobs: [{ name: "build", conclusion: "success" }], plan: [{ status: 0, stdout: "", stderr: "" }],
     cask: V5, pins: V5, feed: V5, page: 200, bench: { user: "barreloflube", builds: 0, free: 66, load: 1.2, minutes: 500 }, bumpBody: "Closes #3", notesBody: "", onMain: "", items: {}, queued: 3, issue: "open", shallow: "false", hidden: [], deploys: [{ id: 70, status: "completed", conclusion: "success", sha: MAIN }], siteJob: "success", feeds: {}, arch: [{ id: 95, status: "completed", conclusion: "success" }],
-    assets: { [V4]: filesOf(V4), [V5]: filesOf(V5) }, dirty: "", changedFiles: "", preflight: { status: 0, stderr: "" }, exits: {}, github: () => null, ...changes,
+    assets: { [V4]: filesOf(V4), [V5]: filesOf(V5) }, dirty: "", changedFiles: "", preflight: { status: 0, stderr: "" }, exits: {}, github: () => null, lane: { mode: "normal" }, ...changes,
     files: { "version.env": versionEnv(V5, 171), [NOTES]: "---\ndate: 2026-12-22\nheadline: Fine.\n---\n\n## Fixed\n\n- **It works.**\n", ...changes.files },
   };
   const writes = [];
@@ -36,6 +36,7 @@ function world(changes = {}) {
   const said = [];
   const sleeps = [];
   const plans = [];
+  const holds = [];
   const ok = (stdout = "") => ({ status: 0, stdout, stderr: "" });
   const lines = (list) => ok(list.map((entry) => JSON.stringify(entry)).join("\n"));
   const answer = (line) => {
@@ -109,6 +110,19 @@ function world(changes = {}) {
       return { status: w.page, text: "" };
     },
     sleep: async (ms) => void sleeps.push(ms),
+    now: () => Date.parse("2026-12-23T03:00:00Z"),
+    lane: {
+      look() {
+        if (w.lane instanceof Error) throw w.lane;
+        return { lane: w.lane, at: "seen" };
+      },
+      write(lane, seen) {
+        assert.equal(seen, "seen");
+        holds.push(lane);
+        if (w.laneRefuses) throw new Error("git push failed: rejected\nmore");
+        w.lane = lane;
+      },
+    },
     say: (text) => said.push(text),
     today: () => "2026-12-23",
     exists: (path) => path in w.files,
@@ -118,7 +132,7 @@ function world(changes = {}) {
       w.files[path] = text;
     },
   };
-  return { w, io, writes, reads, sleeps, plans, run: async (...argv) => ({ code: await nightly(argv, io), text: said.splice(0).join("\n") }) };
+  return { w, io, writes, reads, sleeps, plans, holds, run: async (...argv) => ({ code: await nightly(argv, io), text: said.splice(0).join("\n") }) };
 }
 
 const fresh = { mainVersion: V4, mainBuild: 170, files: { "version.env": versionEnv(V4, 170) }, cask: V4, pins: V4, feed: V4 };
@@ -132,6 +146,7 @@ const redPlan = (error) => [{ status: 1, stdout: `::error::${error}\n`, stderr: 
 
 const bench = (fields) => ({ bench: { user: "barreloflube", builds: 0, free: 66, load: 1.2, minutes: 500, ...fields } });
 const out = { published: [V4, V5], runs: [publishRun()] };
+const ownHold = { mode: "release", reason: `Nightly ${V5}, Release run 77`, until: "2026-12-23T03:40:00.000Z" };
 const STATES = {
   "nobody is logged in at the bench Mac": [{ ...fresh, ...bench({ user: "root" }) }, 0, /problem +bench Mac +the speed gate can't run yet: nobody is logged in at mini's screen\n[\s\S]*next +notes and bump/, [V5]],
   "the bench Mac isn't ready while the bump PR waits": [{ ...fresh, bench: null, pulls: [{ number: 12, ref: `release/prep-${V5}` }] }, 75, /problem +bench Mac .*mini doesn't answer over ssh/],
@@ -191,8 +206,9 @@ const STATES = {
 for (const [name, [changes, code, text, args = []]] of Object.entries(STATES)) {
   test(`status says what comes next and writes nothing: ${name}`, async () => {
     for (const argv of [args, ["status", ...args]]) {
-      const { run, writes, reads } = world(changes);
+      const { run, writes, reads, holds } = world({ ...changes, lane: ownHold });
       const result = await run(...argv);
+      assert.deepEqual(holds, []);
       assert.match(result.text, text);
       assert.equal(result.code, code, result.text);
       assert.deepEqual(writes, []);
@@ -202,11 +218,11 @@ for (const [name, [changes, code, text, args = []]] of Object.entries(STATES)) {
 
   test(`--go and --publish write nothing while waiting or stopped, and never take each other's step: ${name}`, async () => {
     for (const flag of ["--go", "--publish"]) {
-      const { run, writes } = world(changes);
+      const { run, writes, holds } = world(changes);
       const [publishing, finished] = [name === "the nightly can be published", name === "everything is done"];
       if (code === 0 && !finished && publishing === (flag === "--publish")) continue;
       const result = await run(V5, flag);
-      assert.deepEqual(writes, [], `${flag}: ${result.text}`);
+      assert.deepEqual([...writes, ...holds], [], `${flag}: ${result.text}`);
       if (code === 0 && !finished) assert.match(result.text, /Nothing was done: the next step is .*, which needs --/, flag);
       else assert.match(result.text, text, flag);
       assert.equal(result.code, code === 0 && !finished ? 1 : code, result.text);
@@ -288,6 +304,53 @@ test("a dispatch counts only once its run is listed, and a refusal that started 
     assert.equal(answer.code, code, answer.text);
     assert.match(answer.text, text);
     assert.equal(writes.length, 1);
+  }
+});
+
+test("a build that really starts holds CI, dry run and publish alike, and a refused one doesn't", async () => {
+  const until = "2026-12-23T04:00:00.000Z";
+  const reason = `Nightly ${V5}, Release run 200`;
+  const ready = { runs: [dryRun()], files: { [GATE]: passed() } };
+  for (const [changes, flag] of [[{}, "--go"], [ready, "--publish"]]) {
+    const { run, holds } = world(changes);
+    const { code, text } = await run(V5, flag);
+    assert.equal(code, 0, text);
+    assert.deepEqual(holds, [{ mode: "release", reason, until }]);
+    assert.ok(text.indexOf("Release run 200 started") < text.indexOf("Other agents' checks on CI wait for this build"), text);
+    await run(V5, flag);
+    await run();
+    assert.equal(holds.length, 1, "looking again sets nothing");
+  }
+  for (const changes of [{ exits: { gh: 1 } }, { starts: false }, { starts: { sha: OLD } }]) {
+    const { run, holds } = world(changes);
+    assert.equal((await run("--go")).code, 1);
+    assert.deepEqual(holds, []);
+  }
+});
+
+test("the first --go after a build gives CI back, also when the build failed", async () => {
+  for (const [changes, code] of [[{ runs: [dryRun()] }, 0], [{ runs: [dryRun({ conclusion: "failure" })] }, 1]]) {
+    const { run, holds } = world({ ...changes, lane: ownHold });
+    const { code: exit, text } = await run("--go");
+    assert.equal(exit, code, text);
+    assert.deepEqual(holds, [{ mode: "normal" }]);
+  }
+});
+
+test("a switch that fails changes no step, exit code or command of a release", async () => {
+  const ready = { runs: [dryRun()], files: { [GATE]: passed() } };
+  for (const [changes, flag] of [[{}, "--go"], [ready, "--publish"], [{ runs: [dryRun()] }, "--go"]]) {
+    const plain = world(changes);
+    const expected = await plain.run(V5, flag);
+    for (const broken of [{ lane: new Error("no network") }, { lane: { mode: "normal", unread: "no network" } }, { laneRefuses: true, lane: ownHold }]) {
+      const { run, writes } = world({ ...changes, ...broken });
+      const { code, text } = await run(V5, flag);
+      assert.equal(code, expected.code, text);
+      assert.deepEqual(writes, plain.writes);
+      const about = (line) => /CI/.test(line) && /hold|held|wait/.test(line) && !line.startsWith("  ");
+      assert.deepEqual(text.split("\n").filter((line) => !about(line)), expected.text.split("\n").filter((line) => !about(line)));
+      assert.match(text, /^(CI isn't held for this build, which goes on as usual|The hold on CI is left as it is, and ends by itself): .*(no network|rejected)$/m);
+    }
   }
 });
 

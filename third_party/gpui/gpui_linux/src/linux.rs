@@ -8,6 +8,7 @@ mod display_connection;
 mod font_index;
 mod headless;
 mod host_loop;
+mod host_turn;
 mod keyboard;
 mod main_loop_phases;
 mod platform;

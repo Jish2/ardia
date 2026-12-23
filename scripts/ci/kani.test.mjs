@@ -270,6 +270,8 @@ test("the workflow installs the registry's Kani and starts on every folder a pro
   assert.equal(jobsByName.get("state").save_target_cache, true);
   assert.equal(jobsByName.get("state-windows").target_cache, "state");
   assert.equal(jobsByName.get("state-windows").save_target_cache, false);
+  assert.equal(jobsByName.get("sync-merge").target_cache, "sync-merge");
+  assert.equal(jobsByName.get("sync-merge").save_target_cache, true);
   assert.equal(jobsByName.get("sync-adapters").target_cache, "sync-adapters");
   assert.equal(jobsByName.get("sync-adapters").save_target_cache, true);
   assert.equal(jobsByName.get("webkit").target_cache, "webkit");

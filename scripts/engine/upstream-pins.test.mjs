@@ -508,7 +508,7 @@ test("an open tracking issue past page 10 with its label removed is updated, not
   ]);
   const plan = await sync(run, behindReport());
   assert.equal(plan.action, "update");
-  assert.equal(run.calls.filter((call) => call.url.includes("state=all")).length, 13);
+  assert.equal(run.calls.filter((call) => call.url.includes("state=all&creator=github-actions%5Bbot%5D&")).length, 13);
   assert.deepEqual(writes(run.calls).map((call) => call.method), ["PATCH"]);
   assert.ok(run.calls.every((call) => !call.url.includes("labels=")));
 });

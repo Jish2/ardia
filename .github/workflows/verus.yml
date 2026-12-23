@@ -88,9 +88,9 @@ jobs:
         with:
           path: |
             ~/.local/bin/pdd-kit
-            ~/.local/share/pdd-kit
+            ~/.pdd-kit/app
             ~/.pdd-kit/tools
-          key: pdd-kit-verus-v1-Linux-X64-${{ env.PDD_KIT_VERSION }}
+          key: pdd-kit-verus-v2-Linux-X64-${{ env.PDD_KIT_VERSION }}
       - id: rustup-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
@@ -122,7 +122,7 @@ jobs:
             scripts/ci/rustup.sh toolchain install "$VERUS_RUST_TOOLCHAIN" --profile minimal --component rust-src >"$rustup_log" 2>&1 &
             rustup_pid=$!
           fi
-          if [ ! -x "$HOME/.local/bin/pdd-kit" ]; then
+          if ! "$HOME/.local/bin/pdd-kit" --version >/dev/null 2>&1; then
             curl -fsSL --retry 3 "https://raw.githubusercontent.com/githubnext/pdd-kit/$PDD_KIT_VERSION/scripts/install.sh" | bash -s -- --version "$PDD_KIT_VERSION" --minimal
           fi
           if ! "$HOME/.local/bin/pdd-kit" tool verus ready >/dev/null 2>&1; then
@@ -163,9 +163,9 @@ jobs:
         with:
           path: |
             ~/.local/bin/pdd-kit
-            ~/.local/share/pdd-kit
+            ~/.pdd-kit/app
             ~/.pdd-kit/tools
-          key: pdd-kit-verus-v1-Linux-X64-${{ env.PDD_KIT_VERSION }}
+          key: pdd-kit-verus-v2-Linux-X64-${{ env.PDD_KIT_VERSION }}
       - if: ${{ success() && steps.rustup-cache.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9

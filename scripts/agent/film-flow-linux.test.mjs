@@ -3,8 +3,8 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:f
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { DEFAULT_FRAME, UsageError, checkAppPath } from "./film-flow-lib.mjs";
-import { FILMED, SCREEN, linuxDeps, linuxEnvironment, pressAsLinux, recorderArgs, recordingStartMs, screenPainted } from "./film-flow-linux.mjs";
+import { DEFAULT_FRAME, SCENARIOS, UsageError, buildSessionSeed, checkAppPath, checkScenarioFits, findSyncAnchor, inspectFootage } from "./film-flow-lib.mjs";
+import { FILMED, SCREEN, linuxDeps, linuxEnvironment, pressAsLinux, recorderArgs, recordingStartMs, screenArgs, screenPainted } from "./film-flow-linux.mjs";
 
 function extractedPackage(t) {
   const dir = mkdtempSync(join(tmpdir(), "film-linux-"));
@@ -30,6 +30,41 @@ test("the recorder films exactly the window film-flow seeds, inside the private 
   assert.deepEqual([FILMED.x, FILMED.y, FILMED.width, FILMED.height], DEFAULT_FRAME);
   assert.ok(FILMED.x + FILMED.width <= SCREEN.width && FILMED.y + FILMED.height <= SCREEN.height);
   assert.equal(args.at(-1), "/x/window-0-0.mp4");
+});
+
+test("two windows start side by side inside the filmed area, and one window starts as before", () => {
+  const two = buildSessionSeed({ scenario: SCENARIOS["close-second-window"], mode: "light" });
+  assert.deepEqual(two.windows.map(({ id, tabIds }) => [id, tabIds]), [["w1", ["tab-ff-1"]], ["w2", ["tab-ff-2"]]]);
+  assert.deepEqual(two.tabs.map(({ id, windowId }) => [id, windowId]), [["tab-ff-1", "w1"], ["tab-ff-2", "w2"]]);
+  assert.deepEqual([two.windowOrder, two.focusedWindowId], [["w1", "w2"], "w1"]);
+  const [left, right] = two.windows.map(({ frame: [x, y, width, height] }) => ({ x, y, right: x + width, bottom: y + height }));
+  assert.ok(left.right < right.x, "they don't overlap");
+  for (const { x, y, right: end, bottom } of [left, right]) assert.ok(x >= FILMED.x && y >= FILMED.y && end <= FILMED.x + FILMED.width && bottom <= FILMED.y + FILMED.height);
+  const one = buildSessionSeed({ scenario: SCENARIOS.peek, mode: "light" });
+  assert.deepEqual([one.windows.length, one.tabs.length, one.windows[0].frame], [1, 1, DEFAULT_FRAME]);
+});
+
+test("no scenario times a still from a pause before the step that both sides are lined up on", () => {
+  const early = Object.values(SCENARIOS).flatMap(({ name, actions }) => actions.slice(0, findSyncAnchor(actions).index).filter(({ capture }) => capture).map(({ capture }) => `${name}: ${capture}`));
+  assert.deepEqual(early, [], "leave out capture there, and the still is taken at its atSec");
+});
+
+test("a scenario with two windows is refused where only one window is filmed", () => {
+  const scenario = SCENARIOS["close-second-window"];
+  assert.doesNotThrow(() => checkScenarioFits(scenario, "linux"));
+  for (const platform of ["darwin", "win32"]) {
+    assert.throws(() => checkScenarioFits(scenario, platform), UsageError);
+    assert.doesNotThrow(() => checkScenarioFits(SCENARIOS.peek, platform));
+  }
+});
+
+test("the space a closed window leaves is white, so it isn't taken for see-through areas filmed as black", () => {
+  assert.ok(screenArgs().includes("-wr"));
+  const frame = (empty) => Buffer.alloc(16_000, 200).fill(90, 0, 1_600).fill(empty, 8_000);
+  const inspect = (empty) => inspectFootage("x.mp4", { mode: "light", side: "after", sample: () => [frame(empty)] });
+  assert.equal(inspect(255).frames, 1);
+  assert.throws(() => inspect(0), /50% solid black/);
+  assert.equal(screenPainted(new Uint8Array(100).fill(255)), false, "a white screen without a window isn't painted");
 });
 
 test("the app opens on the private screen, never on the person's display or Wayland session", () => {

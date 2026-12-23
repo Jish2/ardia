@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const uiSurface = require("./ui-surface.cjs");
+require("../../scripts/lib/scratch-git.mjs");
 
 const CLI = path.join(__dirname, "ui-surface.cjs");
 

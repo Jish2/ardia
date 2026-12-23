@@ -1,3 +1,5 @@
+import ArdiaDesign
+import CoreGraphics
 import Foundation
 
 nonisolated public enum LoginReport: Hashable, Sendable {
@@ -80,6 +82,17 @@ nonisolated public struct LoginOffer: Hashable, Sendable {
     case 1: logins[0].username.isEmpty ? String(localized: "Fill Password") : logins[0].username
     default: String(localized: "\(logins.count) Passwords")
     }
+  }
+}
+
+nonisolated enum LoginOfferPlacement {
+  static func isCovered(tabID: String, peekSourceID: String?) -> Bool {
+    tabID == peekSourceID
+  }
+
+  static func bottomPadding(resting: CGFloat, container: CGRect, keyboardTop: CGFloat?) -> CGFloat {
+    guard let keyboardTop, keyboardTop < container.maxY else { return resting }
+    return max(resting, container.maxY - keyboardTop + Spacing.tight)
   }
 }
 

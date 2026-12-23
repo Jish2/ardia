@@ -148,7 +148,8 @@ phones a build that isn't a release says Dev.
   1,000,000 + patch × 1,000 plus the nightly number, or 999 for a stable (0.2.47-nightly.2 is 2047002, 0.2.47 is
   2047999; `apps/android/scripts/android-version.ts`). A build without one is Dev. It ships as an APK on GitHub Releases
   through `android-release.yml`, as a draft prerelease `android-v<version>` that only the owner publishes
-  (see `apps/android/README.md`). No Play listing.
+  (see `apps/android/README.md`). Publishing it deploys the site with the new APK link (`android-site.yml`).
+  No Play listing.
 - **CLI.** It has its own version and releases in ardia-browser/plugins (`cli-v<version>`). Each Ardia release, nightly
   or stable, bundles the version pinned in `apps/browser/official-plugins.json` and signs it with the app
   (`spec/cli.md`); a new command reaches users when the pin moves and the next Ardia release ships.

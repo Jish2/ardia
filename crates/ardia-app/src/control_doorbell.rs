@@ -12,12 +12,15 @@ use crate::coordinator::AppCoordinator;
 mod coordinator;
 use crate::platform::doorbell_prompt as prompt;
 mod queue;
+mod refusal;
 mod transport;
 #[cfg(unix)]
 mod unix;
 
 pub use prompt::{dismiss, present};
+use queue::SHOWN_NAME_LIMIT;
 pub use queue::{PromptQueue, PromptResult, PromptStep, Question, prompt_text};
+pub use refusal::{Refused, refusal, refusal_line};
 pub use transport::PeerSource;
 use transport::{IpcTransport, PeerHandle, SystemPeers};
 #[cfg(unix)]
@@ -26,6 +29,7 @@ pub use transport::{peer_hung_up, peer_left};
 pub const ASK_SECONDS: f64 = 60.0;
 pub const MAX_WAITING: usize = 8;
 pub const QUIET_AFTER_REFUSAL: f64 = 30.0;
+pub const REFUSED_TOOL_SECONDS: f64 = 60.0;
 pub const TICK: Duration = Duration::from_secs(1);
 pub const APPROVALS_RECHECK: Duration = Duration::from_secs(15);
 pub const TITLE: &str = "A program wants to control Ardia";
@@ -51,13 +55,14 @@ pub enum Outcome {
     Deny,
     Unshown,
     Timeout,
-    TimeoutWithoutPause,
     Left,
     Stopped,
     Full,
     Quiet,
     Replaced,
+    Busy,
     Unanswered { why: Unanswered, seconds_left: u32 },
+    ToolPaused { seconds_left: u32 },
     Unsaved,
     Off,
 }
@@ -66,6 +71,7 @@ pub enum Outcome {
 pub enum Unanswered {
     Timeout,
     Replaced,
+    Busy,
     WindowClosed,
 }
 
@@ -85,73 +91,18 @@ pub fn doorbell_outcome_field(outcome: Outcome) -> Option<&'static str> {
         Outcome::Always => "cli_socket_doorbell_always",
         Outcome::Deny => "cli_socket_doorbell_deny",
         Outcome::Unshown => "cli_socket_doorbell_unshown",
-        Outcome::Timeout | Outcome::TimeoutWithoutPause => "cli_socket_doorbell_timeout",
+        Outcome::Timeout => "cli_socket_doorbell_timeout",
         Outcome::Left => "cli_socket_doorbell_left",
         Outcome::Stopped => "cli_socket_doorbell_stopped",
         Outcome::Unsaved => "cli_socket_doorbell_unsaved",
         Outcome::Full
         | Outcome::Quiet
         | Outcome::Replaced
+        | Outcome::Busy
         | Outcome::Unanswered { .. }
+        | Outcome::ToolPaused { .. }
         | Outcome::Off => return None,
     })
-}
-
-fn unanswered(why: Unanswered, seconds_left: u32) -> String {
-    let unit = if seconds_left == 1 {
-        "second"
-    } else {
-        "seconds"
-    };
-    let wait = format!("{seconds_left} {unit}");
-    match why {
-        Unanswered::Timeout => format!(
-            "Ardia asked whether this program may control it, and nobody answered in time. Try again in {wait}, and Ardia will ask again."
-        ),
-        Unanswered::Replaced => format!(
-            "Ardia's question about this program closed before anyone answered. Try again in {wait}, and Ardia will ask again."
-        ),
-        Unanswered::WindowClosed => {
-            format!("Ardia's window closed before anyone answered. Ardia can ask again in {wait}.")
-        }
-    }
-}
-
-pub fn refusal(outcome: Outcome) -> String {
-    match outcome {
-        Outcome::Timeout => return unanswered(Unanswered::Timeout, QUIET_AFTER_REFUSAL as u32),
-        Outcome::Unanswered { why, seconds_left } => return unanswered(why, seconds_left),
-        Outcome::TimeoutWithoutPause => {
-            "Ardia asked whether this program may control it, and nobody answered in time."
-        }
-        Outcome::Replaced => {
-            "Ardia's question about this program closed before anyone answered. Try again, and Ardia will ask again."
-        }
-        Outcome::Deny | Outcome::Quiet => {
-            "You chose Don't Allow when Ardia asked whether this program may control it."
-        }
-        Outcome::Unshown => {
-            "Ardia has to ask before this program may control it, and nobody can see the question (no Ardia window is on screen, or Ardia runs in the background)."
-        }
-        Outcome::Full => {
-            "Too many programs are connected to Ardia or waiting to be let in. Try again in a minute."
-        }
-        Outcome::Stopped => "Control was turned off before anyone answered.",
-        _ => "Ardia didn't let this program control it.",
-    }
-    .to_owned()
-}
-
-pub fn refusal_line(outcome: Outcome) -> serde_json::Value {
-    if outcome == Outcome::Off {
-        return serde_json::json!({ "id": null, "error": { "code": "failed", "message": crate::control_protocol::CONTROL_OFF } });
-    }
-    let code = if outcome == Outcome::Full {
-        PeerHandle::FULL_CODE
-    } else {
-        "refused"
-    };
-    serde_json::json!({ "id": null, "error": { "code": code, "message": refusal(outcome) } })
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -178,17 +129,18 @@ fn pause_name(key: Option<&str>, process: &str) -> String {
     key.map_or_else(|| format!("process:{process}"), str::to_owned)
 }
 
+fn tool_of(key: Option<&str>, peer: &ControlPeer) -> Option<String> {
+    let path = peer.path.as_deref().filter(|_| key.is_none())?;
+    Some(format!("tool:{}:{path}", peer.name()))
+}
+
 impl Ask {
     fn pause_name(&self) -> String {
         pause_name(self.key.as_deref(), &self.process)
     }
 
-    fn timed_out(&self) -> Outcome {
-        if self.key.is_some() {
-            Outcome::Timeout
-        } else {
-            Outcome::TimeoutWithoutPause
-        }
+    fn tool(&self) -> Option<String> {
+        tool_of(self.key.as_deref(), &self.peer)
     }
 }
 
@@ -215,6 +167,7 @@ pub struct Doorbell {
     waiting: HashMap<u64, u64>,
     quiet: HashMap<String, (f64, Outcome)>,
     replaced: HashSet<String>,
+    refused_tools: HashMap<String, (f64, String)>,
     next: u64,
 }
 
@@ -228,9 +181,15 @@ impl Doorbell {
         now: f64,
     ) -> Ring {
         self.quiet.retain(|_, (until, _)| *until > now);
+        self.refused_tools
+            .retain(|_, (at, _)| now - *at < REFUSED_TOOL_SECONDS);
         let process = token.process();
-        if let Some(&(until, ended)) = self.quiet.get(&pause_name(key.as_deref(), &process)) {
-            return Ring::Refused(still_paused(ended, (until - now).ceil() as u32));
+        let paused = self
+            .quiet
+            .get(&pause_name(key.as_deref(), &process))
+            .or_else(|| self.quiet.get(&tool_of(key.as_deref(), peer)?));
+        if let Some(&(until, ended)) = paused {
+            return Ring::Refused(still_paused(ended, seconds_until(until, now)));
         }
         if self.waiting.len() >= MAX_WAITING {
             return Ring::Refused(Outcome::Full);
@@ -294,6 +253,7 @@ impl Doorbell {
                 | Outcome::Deny
                 | Outcome::Unshown
                 | Outcome::Replaced
+                | Outcome::Busy
                 | Outcome::Unanswered { .. }
         );
         let Some(ask) = self.asks.get(&id).cloned().filter(|_| answerable) else {
@@ -304,30 +264,31 @@ impl Doorbell {
             return (false, out);
         }
         if ask.deadline <= now {
-            out.extend(self.end(id, ask.timed_out(), false, Grant::default()));
-            self.quiet_all(ask.key.as_deref(), Outcome::Timeout, now, &mut out);
+            out.extend(self.end(id, Outcome::Timeout, false, Grant::default()));
+            self.pause(ask.pause_name(), Outcome::Timeout, now, &mut out);
             return (false, out);
         }
         match outcome {
             Outcome::Deny => {
                 out.extend(self.end(id, Outcome::Deny, false, Grant::default()));
-                self.quiet_all(ask.key.as_deref(), Outcome::Deny, now, &mut out);
+                self.pause(ask.pause_name(), Outcome::Deny, now, &mut out);
+                self.note_refused_tool(&ask, now, &mut out);
                 return (true, out);
             }
             Outcome::Unshown => {
                 out.extend(self.end(id, Outcome::Unshown, false, Grant::default()));
                 return (true, out);
             }
-            Outcome::Replaced => {
+            Outcome::Replaced | Outcome::Busy => {
                 if self.replaced.insert(ask.pause_name()) {
-                    out.extend(self.end(id, Outcome::Replaced, false, Grant::default()));
+                    out.extend(self.end(id, outcome, false, Grant::default()));
                 } else {
-                    self.pause(
-                        ask.pause_name(),
-                        Unanswered::Replaced.paused(),
-                        now,
-                        &mut out,
-                    );
+                    let why = if outcome == Outcome::Busy {
+                        Unanswered::Busy
+                    } else {
+                        Unanswered::Replaced
+                    };
+                    self.pause(ask.pause_name(), why.paused(), now, &mut out);
                 }
                 return (true, out);
             }
@@ -336,6 +297,9 @@ impl Doorbell {
                 return (true, out);
             }
             Outcome::Once => {
+                if let Some(tool) = ask.tool() {
+                    self.refused_tools.remove(&tool);
+                }
                 out.extend(self.end(id, Outcome::Once, true, Grant::default()));
                 return (true, out);
             }
@@ -407,8 +371,8 @@ impl Doorbell {
             if ask.connections.is_empty() || !alive(&ask.token) {
                 out.extend(self.end(ask.id, Outcome::Left, false, Grant::default()));
             } else if ask.deadline <= now {
-                out.extend(self.end(ask.id, ask.timed_out(), false, Grant::default()));
-                self.quiet_all(ask.key.as_deref(), Outcome::Timeout, now, &mut out);
+                out.extend(self.end(ask.id, Outcome::Timeout, false, Grant::default()));
+                self.pause(ask.pause_name(), Outcome::Timeout, now, &mut out);
             }
         }
         out
@@ -427,12 +391,23 @@ impl Doorbell {
         self.waiting.clear();
         self.quiet.clear();
         self.replaced.clear();
+        self.refused_tools.clear();
         out
     }
 
-    fn quiet_all(&mut self, key: Option<&str>, outcome: Outcome, now: f64, out: &mut Vec<Ended>) {
-        if let Some(key) = key {
-            self.pause(key.to_owned(), outcome, now, out);
+    fn note_refused_tool(&mut self, ask: &Ask, now: f64, out: &mut Vec<Ended>) {
+        let Some(tool) = ask.tool() else {
+            return;
+        };
+        let refused_another = self
+            .refused_tools
+            .remove(&tool)
+            .is_some_and(|(at, process)| process != ask.process && now - at < REFUSED_TOOL_SECONDS);
+        if refused_another {
+            let seconds_left = QUIET_AFTER_REFUSAL as u32;
+            self.pause(tool, Outcome::ToolPaused { seconds_left }, now, out);
+        } else {
+            self.refused_tools.insert(tool, (now, ask.process.clone()));
         }
     }
 
@@ -440,7 +415,7 @@ impl Doorbell {
         let same: Vec<u64> = self
             .asks
             .values()
-            .filter(|a| a.pause_name() == name)
+            .filter(|a| a.pause_name() == name || a.tool().as_ref() == Some(&name))
             .map(|a| a.id)
             .collect();
         self.quiet
@@ -454,7 +429,7 @@ impl Doorbell {
         let ask = self.asks.remove(&id)?;
         if !matches!(
             outcome,
-            Outcome::Replaced | Outcome::Left | Outcome::Unshown
+            Outcome::Replaced | Outcome::Busy | Outcome::Left | Outcome::Unshown
         ) {
             self.replaced.remove(&ask.pause_name());
         }
@@ -479,6 +454,10 @@ impl Doorbell {
     }
 }
 
+fn seconds_until(until: f64, now: f64) -> u32 {
+    (until - now).min(QUIET_AFTER_REFUSAL).ceil() as u32
+}
+
 fn still_paused(ended: Outcome, seconds_left: u32) -> Outcome {
     match ended {
         Outcome::Timeout => Outcome::Unanswered {
@@ -486,6 +465,7 @@ fn still_paused(ended: Outcome, seconds_left: u32) -> Outcome {
             seconds_left,
         },
         Outcome::Unanswered { why, .. } => Outcome::Unanswered { why, seconds_left },
+        Outcome::ToolPaused { .. } => Outcome::ToolPaused { seconds_left },
         _ => Outcome::Quiet,
     }
 }
@@ -494,10 +474,10 @@ fn ends_by_itself(outcome: Outcome) -> bool {
     matches!(
         outcome,
         Outcome::Timeout
-            | Outcome::TimeoutWithoutPause
             | Outcome::Left
             | Outcome::Unshown
             | Outcome::Replaced
+            | Outcome::Busy
             | Outcome::Unanswered { .. }
     )
 }

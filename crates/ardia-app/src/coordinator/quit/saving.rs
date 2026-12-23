@@ -3,8 +3,8 @@ use std::sync::mpsc::sync_channel;
 use std::time::{Duration, Instant};
 
 use ardia_fs::durable::Ended;
-use ardia_state::BrowserStore;
 use ardia_state::settled::Settled;
+use ardia_state::{BrowserStore, DataDir};
 
 use super::AppCoordinator;
 
@@ -87,6 +87,7 @@ pub(super) fn before_the_session_ends(app: &AppCoordinator) {
     if app.store.is_shut_down() {
         return;
     }
+    app.sign_out.asked();
     let asked = Instant::now();
     let deadline = asked + SAVE_LIMIT;
     let me = app.weak();
@@ -94,7 +95,9 @@ pub(super) fn before_the_session_ends(app: &AppCoordinator) {
     let started =
         crate::counted::thread_under("ardia-session-save", crate::counted::token(), move || {
             if let Some(app) = me.upgrade() {
-                let _ = done.send(save_everything_by(&app, deadline));
+                let saved = save_everything_by(&app, deadline);
+                tell_the_launch_guard(&app);
+                let _ = done.send(saved);
             }
         });
     let saved = match started {
@@ -108,7 +111,40 @@ pub(super) fn before_the_session_ends(app: &AppCoordinator) {
     };
     *app.waited_for_session_end.lock() += asked.elapsed();
     if !saved {
-        log::warn!("not everything was saved before the system session ends");
+        log::warn!("not everything was saved or noted before the system session ends");
+    }
+}
+
+fn tell_the_launch_guard(app: &AppCoordinator) {
+    let Some(folder) = app.config.data_dir.as_deref() else {
+        return;
+    };
+    let noted = app.store.write_fenced(|| {
+        app.sign_out
+            .note_the_latest(&DataDir::new(folder))
+            .map_err(std::io::Error::other)
+    });
+    if let Err(problem) = noted {
+        log::warn!("couldn't tell the launch guard about the sign-out: {problem}");
+    }
+}
+
+pub(super) fn after_the_session_goes_on(app: &AppCoordinator) {
+    if !app.sign_out.cancelled() {
+        return;
+    }
+    let me = app.weak();
+    let started = crate::counted::thread_under(
+        "ardia-session-goes-on",
+        crate::counted::token(),
+        move || {
+            if let Some(app) = me.upgrade() {
+                tell_the_launch_guard(&app);
+            }
+        },
+    );
+    if let Err(problem) = started {
+        log::warn!("the launch guard won't hear that the sign-out was cancelled: {problem}");
     }
 }
 

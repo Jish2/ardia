@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use crate::coordinator::AppCoordinator;
+use crate::next_start::{NextStart, Start};
 use crate::quit_steps::Step;
 use crate::shutdown_watchdog::during;
 
@@ -52,13 +53,26 @@ pub fn drain_profile_writers_within(
 }
 
 pub fn shut_down_or_exit(coordinator: &Arc<AppCoordinator>, budget: DrainBudget) {
-    if budget == QUIT_DRAIN {
-        crate::relaunch::if_chosen(coordinator);
-    }
+    shut_down_then(coordinator, budget, crate::relaunch::chosen);
+}
+
+pub(crate) fn shut_down_then(
+    coordinator: &Arc<AppCoordinator>,
+    budget: DrainBudget,
+    choose_next: impl FnOnce(&AppCoordinator) -> Option<Start>,
+) {
     let deadline = arm_shutdown_watchdog(budget);
+    let next = NextStart::note(|| {
+        if budget == QUIT_DRAIN {
+            choose_next(coordinator)
+        } else {
+            None
+        }
+    });
     crate::webkit::page::close_main_pump();
-    let _ = drain_profile_writers_by(coordinator, budget, deadline);
+    let drained = drain_profile_writers_by(coordinator, budget, deadline);
     crate::shutdown_watchdog::conclude(DRAIN_TIMEOUT_EXIT);
+    next.start_if_saved(drained);
 }
 
 pub fn arm_shutdown_watchdog(budget: DrainBudget) -> std::time::Instant {

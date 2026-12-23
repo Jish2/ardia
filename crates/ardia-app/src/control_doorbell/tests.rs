@@ -308,18 +308,201 @@ fn a_question_whose_window_closed_waits_30_seconds() {
     }
 }
 
-#[test]
-fn only_a_program_that_has_to_wait_is_told_to_wait() {
-    let mut bell = Doorbell::default();
-    let unknown = ControlPeer::unknown(1);
-    asked(bell.ring(1, &unknown, None, token(1), 0.0));
-    let ended = bell.check(60.0, |_| true);
-    assert_hears(ended[0].outcome, NOBODY_ANSWERED);
+fn script_of(tool: &str) -> ControlPeer {
+    let peer = ControlPeer {
+        path: Some(format!("/usr/bin/{tool}")),
+        ..ControlPeer::unknown(1)
+    };
     assert_eq!(
-        doorbell_outcome_field(ended[0].outcome),
-        doorbell_outcome_field(Outcome::Timeout)
+        peer.approval_key(),
+        None,
+        "{tool} runs other people's scripts"
     );
-    asked(bell.ring(2, &unknown, None, token(1), 60.0));
+    peer
+}
+
+fn connects(bell: &mut Doorbell, peer: &ControlPeer, process: u32, now: f64) -> Ring {
+    bell.ring(
+        u64::from(process),
+        peer,
+        peer.approval_key(),
+        token(process),
+        now,
+    )
+}
+
+fn dont_allow(bell: &mut Doorbell, peer: &ControlPeer, process: u32, now: f64) -> Vec<Ended> {
+    let q = asked(connects(bell, peer, process, now));
+    let (answered, ended) = bell.answer(
+        q.ask,
+        Outcome::Deny,
+        now,
+        |_| true,
+        |_| panic!("nothing is saved"),
+    );
+    assert!(answered);
+    assert_eq!((ended[0].ask, ended[0].outcome), (q.ask, Outcome::Deny));
+    assert!(ended.iter().all(|end| !end.admit));
+    ended
+}
+
+fn assert_hears_about_its_tool(ring: Ring, peer: &ControlPeer, wait: &str) {
+    let Ring::Refused(outcome) = ring else {
+        panic!("nobody is asked, got {ring:?}");
+    };
+    assert_eq!(doorbell_outcome_field(outcome), None);
+    let line = Refused::hearing(outcome, peer).line();
+    assert_eq!(line["error"]["code"], "refused");
+    assert_eq!(
+        line["error"]["message"],
+        format!(
+            "You chose Don't Allow for another program run by {}. Ardia can ask again in {wait}.",
+            peer.name()
+        )
+    );
+}
+
+#[test]
+fn after_dont_allow_a_script_waits_30_seconds_and_other_scripts_do_not() {
+    let mut bell = Doorbell::default();
+    let python = script_of("python3");
+    dont_allow(&mut bell, &python, 1, 0.0);
+    for now in [0.0, 15.0, 29.9] {
+        assert_eq!(
+            connects(&mut bell, &python, 1, now),
+            Ring::Refused(Outcome::Quiet)
+        );
+    }
+    asked(connects(&mut bell, &python, 2, 1.0));
+    asked(connects(&mut bell, &python, 1, 30.0));
+}
+
+#[test]
+fn a_second_dont_allow_within_a_minute_makes_the_whole_tool_wait_30_seconds() {
+    for (second, waits) in [(0.0, true), (59.9, true), (60.0, false), (90.0, false)] {
+        let mut bell = Doorbell::default();
+        let python = script_of("python3");
+        dont_allow(&mut bell, &python, 1, 0.0);
+        let ended = dont_allow(&mut bell, &python, 2, second);
+        assert_eq!(ended.len(), 1);
+        if !waits {
+            asked(connects(&mut bell, &python, 3, second));
+            continue;
+        }
+        for (after, wait) in [(0.0, "30 seconds"), (9.5, "21 seconds"), (29.5, "1 second")] {
+            let ring = connects(&mut bell, &python, 3, second + after);
+            assert_hears_about_its_tool(ring, &python, wait);
+        }
+        assert_eq!(
+            connects(&mut bell, &python, 2, second + 1.0),
+            Ring::Refused(Outcome::Quiet),
+            "the script that was refused hears its own Don't Allow"
+        );
+        asked(connects(&mut bell, &script_of("node"), 4, second + 1.0));
+        let known = peer("agent");
+        asked(connects(&mut bell, &known, 5, second + 1.0));
+        asked(connects(&mut bell, &python, 3, second + 30.0));
+    }
+}
+
+#[test]
+fn a_waiting_script_is_told_at_once_when_its_tool_starts_to_wait() {
+    let mut bell = Doorbell::default();
+    let python = script_of("python3");
+    let node = script_of("node");
+    let waiting = asked(connects(&mut bell, &python, 9, 0.0));
+    let other = asked(connects(&mut bell, &node, 8, 0.0));
+    dont_allow(&mut bell, &python, 1, 1.0);
+    assert_eq!(bell.open_asks(), vec![waiting.ask, other.ask]);
+    let ended = dont_allow(&mut bell, &python, 2, 2.0);
+    assert_eq!(ended.len(), 2);
+    assert_eq!((ended[1].ask, ended[1].admit), (waiting.ask, false));
+    assert_eq!(ended[1].connections, vec![9]);
+    assert_hears_about_its_tool(Ring::Refused(ended[1].outcome), &python, "30 seconds");
+    assert_eq!(bell.open_asks(), vec![other.ask]);
+}
+
+#[test]
+fn only_two_scripts_make_their_tool_wait_and_allow_once_starts_over() {
+    let python = script_of("python3");
+    let mut bell = Doorbell::default();
+    dont_allow(&mut bell, &python, 1, 0.0);
+    dont_allow(&mut bell, &python, 1, 30.0);
+    asked(connects(&mut bell, &python, 2, 31.0));
+
+    let mut bell = Doorbell::default();
+    dont_allow(&mut bell, &python, 1, 0.0);
+    let q = asked(connects(&mut bell, &python, 2, 1.0));
+    let (_, ended) = bell.answer(q.ask, Outcome::Once, 1.0, |_| true, |_| true);
+    assert!(ended[0].admit);
+    dont_allow(&mut bell, &python, 3, 2.0);
+    asked(connects(&mut bell, &python, 4, 3.0));
+
+    let mut bell = Doorbell::default();
+    dont_allow(&mut bell, &python, 1, 0.0);
+    assert!(bell.stop().is_empty());
+    dont_allow(&mut bell, &python, 2, 1.0);
+    asked(connects(&mut bell, &python, 3, 2.0));
+}
+
+#[test]
+fn a_tool_never_waits_longer_however_often_it_is_refused() {
+    let mut bell = Doorbell::default();
+    let python = script_of("python3");
+    let mut now = 0.0;
+    for round in 0..20 {
+        let process = round * 3 + 1;
+        dont_allow(&mut bell, &python, process, now);
+        dont_allow(&mut bell, &python, process + 1, now);
+        let ring = connects(&mut bell, &python, process + 2, now);
+        assert_hears_about_its_tool(ring, &python, "30 seconds");
+        now += QUIET_AFTER_REFUSAL;
+    }
+    asked(connects(&mut bell, &python, 1000, now));
+}
+
+#[test]
+fn a_question_nobody_answers_makes_only_its_own_script_wait() {
+    let mut bell = Doorbell::default();
+    let python = script_of("python3");
+    for process in [1, 2] {
+        asked(connects(&mut bell, &python, process, 0.0));
+    }
+    let ended = bell.check(60.0, |_| true);
+    assert_eq!(ended.len(), 2);
+    for end in &ended {
+        assert_eq!(end.outcome, Outcome::Timeout);
+        assert_hears(end.outcome, &try_again_in(NOBODY_ANSWERED, "30 seconds"));
+    }
+    let ring = connects(&mut bell, &python, 1, 80.0);
+    assert_refused_without_asking(ring, &try_again_in(NOBODY_ANSWERED, "10 seconds"));
+    asked(connects(&mut bell, &python, 3, 80.0));
+    asked(connects(&mut bell, &python, 1, 90.0));
+}
+
+#[test]
+fn a_program_hears_that_ardia_is_asking_something_else() {
+    const BUSY: &str = "Ardia is asking something else right now.";
+    for (p, key) in programs_with_and_without_a_key() {
+        let mut bell = Doorbell::default();
+        let ring = |bell: &mut Doorbell, connection, now| {
+            bell.ring(connection, &p, key.clone(), token(7), now)
+        };
+        let q = asked(ring(&mut bell, 1, 0.0));
+        assert_eq!(q.answer_for(PromptResult::Busy), Outcome::Busy);
+        let told = ends_without_a_yes(&mut bell, q.ask, Outcome::Busy, 0.0);
+        assert_hears(
+            told,
+            &format!("{BUSY} Try again, and Ardia will ask about this program."),
+        );
+        let q = asked(ring(&mut bell, 2, 1.0));
+        let told = ends_without_a_yes(&mut bell, q.ask, Outcome::Busy, 1.0);
+        let wait =
+            |wait| format!("{BUSY} Try again in {wait}, and Ardia will ask about this program.");
+        assert_hears(told, &wait("30 seconds"));
+        assert_refused_without_asking(ring(&mut bell, 3, 11.0), &wait("20 seconds"));
+        asked(ring(&mut bell, 4, 31.0));
+    }
 }
 
 #[test]

@@ -51,6 +51,8 @@ For each fix:
    It goes engines → bump and notes → bump PR → main's checks (release.yml's own preflight, before anything is
    dispatched) → dry run → speed gate → publish → live feeds → Homebrew tap → Arch → release files → site downloads PR → site deploy. It never
    merges, labels, reruns or cancels; it names the failed jobs and prints the command.
+   Once a build it started is listed, other agents' checks on CI wait for it, 60 minutes at most; the next `--go` or
+   `--publish` after the build ends that early. If the switch fails, it says so in one line and the release goes on.
 
    **Publish only after the owner's go-ahead that names this version.** A general request for a nightly covers the steps
    up to the speed gate. The command can't check for the go-ahead.
@@ -373,7 +375,8 @@ node scripts/benchmarks/desktop/xbench.mjs clean --out $X/out --apps $X/apps --b
 ## 5. Publish
 
 Both channels publish with `publish.sh` (`.agents/guides/releasing-reference.md` › Cutting a release, step 4). From CI, after the smoke test
-and, for a stable, the perf gate passed, promote the dry run that passed them ("Promoting a dry run" below):
+and, for a stable, the perf gate passed, promote the dry run that passed them ("Promoting a dry run" below).
+Around a build started by hand, run `scripts/agent/ci-lane release --minutes 60 --reason "<version>"`, then `scripts/agent/ci-lane normal`:
 
 ```bash
 gh workflow run release.yml -R ardia-browser/ardia --ref main -f version=<version> -f dry_run=false -f windows=true -f linux=true -f from_run=<dry-run id>
@@ -583,6 +586,10 @@ download, when it has `Ardia-<version>-x86_64.dmg`) and rewrites the README's li
 For a stable release with a Linux x64 tarball, it also writes `nix/stable.json` using GitHub's SHA-256 for that asset.
 Commit the updated Nix pin with the site metadata and README. If GitHub hasn't published the digest yet, rerun
 the command once it has.
+
+Every site deploy from CI also runs `site-version.mjs --published`, which moves the Windows, Linux and Android downloads
+to their newest published releases. The committed versions are what it falls back to when GitHub can't be reached, so
+run it and commit `release.json` with the next site change.
 
 The Intel DMG lands when the Release workflow's `intel-publish` job finishes. Run this once that job
 is done, or run it again then, or the Intel download stays on the previous version. If a release changes a

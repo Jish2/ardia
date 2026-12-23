@@ -371,18 +371,38 @@ pub fn take_adoption(
     config: &LaunchConfig,
 ) -> Result<(), crate::adopt::Refusal> {
     if let Some(adopted) = crate::adopt::take_for_start(adoption, config)? {
-        log::info!(
-            "kept {} React Native documents in {}{}",
-            adopted.files,
-            adopted.backup.display(),
-            if adopted.reused {
-                " (a copy an interrupted start had made, unchanged since)"
-            } else {
-                ""
-            }
-        );
+        log_kept(&adopted);
     }
     Ok(())
+}
+
+pub fn take_adoption_or_ask(
+    adoption: crate::adopt::Adoption,
+    config: &LaunchConfig,
+) -> Result<Option<crate::adopt::Unanswered>, crate::adopt::Refusal> {
+    if crate::adopt::answers_itself(config) {
+        return take_adoption(adoption, config).map(|()| None);
+    }
+    Ok(match crate::adopt::take_or_leave_open(adoption, config) {
+        Ok(adopted) => {
+            log_kept(&adopted);
+            None
+        }
+        Err(unanswered) => Some(*unanswered),
+    })
+}
+
+fn log_kept(adopted: &crate::adopt::Adopted) {
+    log::info!(
+        "kept {} React Native documents in {}{}",
+        adopted.files,
+        adopted.backup.display(),
+        if adopted.reused {
+            " (a copy an interrupted start had made, unchanged since)"
+        } else {
+            ""
+        }
+    );
 }
 
 #[allow(clippy::arc_with_non_send_sync)]

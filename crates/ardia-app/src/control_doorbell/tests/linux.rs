@@ -117,6 +117,7 @@ fn admit_answering(
         std::thread::spawn(move || {
             let _other = other;
             app.admit_control_peer(connection, &stream, &AtomicBool::new(false))
+                .map_err(|refused| refused.map(|refused| refused.outcome))
         })
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
@@ -275,8 +276,10 @@ impl Bench {
         let (stream, program) = Stream::pair().expect("pair");
         let stop = Arc::new(AtomicBool::new(false));
         let (app, stopping) = (self.app.clone(), stop.clone());
-        let admitting =
-            std::thread::spawn(move || app.admit_control_peer(connection, &stream, &stopping));
+        let admitting = std::thread::spawn(move || {
+            app.admit_control_peer(connection, &stream, &stopping)
+                .map_err(|refused| refused.map(|refused| refused.outcome))
+        });
         Waiting {
             connection,
             program: Some(program),
@@ -424,13 +427,13 @@ fn a_programs_question_never_pushes_another_question_away(cx: &mut gpui::TestApp
     let bench = Bench::new(cx);
     let mut other = bench.ask_something_else(cx);
     let shown = bench.drawn(cx);
-    for (connection, told) in [(1, Outcome::Replaced), (2, Unanswered::Replaced.paused())] {
+    for (connection, told) in [(1, Outcome::Busy), (2, Unanswered::Busy.paused())] {
         let waiting = bench.connect(connection);
         assert_eq!(bench.refused(cx, waiting), Some(told));
         assert_eq!(bench.drawn(cx), shown, "the first question is still there");
         assert_eq!(other.try_recv(), Ok(None), "and still waits for its answer");
     }
-    bench.assert_paused(cx, 3, Unanswered::Replaced);
+    bench.assert_paused(cx, 3, Unanswered::Busy);
 }
 
 #[gpui::test]

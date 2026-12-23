@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import "../lib/scratch-git.mjs";
 
 const script = fileURLToPath(new URL("./film-windows", import.meta.url));
 const driver = readFileSync(new URL("../windows/film-gpui.ps1", import.meta.url), "utf8");

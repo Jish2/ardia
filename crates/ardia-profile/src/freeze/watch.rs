@@ -7,7 +7,7 @@ use super::load::{Load, Reading};
 use super::{
     Captured, Frame, Image, Images, MAX_FRAMES, NO_FRAME, Stack, app_active, images, platform,
 };
-use crate::record::{BUSY_SINCE_NS, HANG_EVENT_FLOOR_US, now_ns};
+use crate::record::{BUSY_SINCE_NS, HANG_EVENT_FLOOR_US, turn_now_ns};
 
 const MAX_SAMPLES: usize = 3;
 
@@ -145,7 +145,7 @@ fn pending() -> MutexGuard<'static, Pending> {
 }
 
 pub(crate) fn take(at_ns: u64) -> Captured {
-    take_reading(at_ns, now_ns(), &platform::reading())
+    take_reading(at_ns, turn_now_ns(), &platform::reading())
 }
 
 fn take_reading(at_ns: u64, ended_ns: u64, reading: &Reading) -> Captured {
@@ -623,6 +623,22 @@ fn captured_so_far(
         }),
         load: pending.mark.load(now_ns, reading),
     })
+}
+
+#[cfg(test)]
+struct AlwaysSampled;
+
+#[cfg(test)]
+impl Sampler for AlwaysSampled {
+    fn take(&mut self, _: &mut RawStack) -> Taken {
+        Taken::Stack
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn look_for_tests(now_ns: u64) {
+    SAMPLING.store(true, Ordering::Release);
+    turn(now_ns, &mut AlwaysSampled);
 }
 
 #[cfg(test)]

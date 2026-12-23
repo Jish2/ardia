@@ -16,7 +16,7 @@ function makeTempDir(t, beforeRemoving = () => {}) {
     try {
       await beforeRemoving(dir);
     } finally {
-      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      rmSync(dir, { recursive: true, force: true });
     }
   });
   return dir;
@@ -597,8 +597,9 @@ function deafChromeOptions(dir) {
   return { wtype: fakeWtype(dir, { deafChrome: true }) };
 }
 
-function waylandOptions(dir, out, procRoot, { sway = fakeSway(dir), swaymsg = fakeSwaymsg(dir), grim = fakeGrim(dir), wtype = fakeWtype(dir), frameTimeoutMs = 2_000, stageTimeoutMs = 2_000, grainTimeoutMs = null, toolBudgetMs = undefined } = {}) {
-  return { stageClock: toolClock(dir, { budgetMs: toolBudgetMs }), app: join(dir, "app"), pkg: null, out, expectedVersion: null, timeoutSeconds: 15, requireUbo: false, layoutOnly: false, xvfb: true, wayland: true, noSandbox: false, sway, swaymsg, grim, wtype, procRoot, frameTimeoutMs, ...(stageTimeoutMs === null ? {} : { stageTimeoutMs }), ...(grainTimeoutMs === null ? {} : { grainTimeoutMs }) };
+function waylandOptions(dir, out, procRoot, { sway = fakeSway(dir), swaymsg = fakeSwaymsg(dir), grim = fakeGrim(dir), wtype = fakeWtype(dir), frameTimeoutMs = 2_000, stageTimeoutMs = 2_000, grainTimeoutMs = null, toolBudgetMs = undefined, stageClock = null, mayTimeOut = false } = {}) {
+  if (!mayTimeOut && !stageClock && Math.min(...[frameTimeoutMs, stageTimeoutMs, grainTimeoutMs].filter((limit) => limit !== null)) < 2_000) throw new Error("a run that has to pass within less than 2000 ms needs a stageClock of its own: real time also counts a busy machine's stalls");
+  return { stageClock: stageClock ?? toolClock(dir, { budgetMs: toolBudgetMs }), app: join(dir, "app"), pkg: null, out, expectedVersion: null, timeoutSeconds: 15, requireUbo: false, layoutOnly: false, xvfb: true, wayland: true, noSandbox: false, sway, swaymsg, grim, wtype, procRoot, frameTimeoutMs, ...(stageTimeoutMs === null ? {} : { stageTimeoutMs }), ...(grainTimeoutMs === null ? {} : { grainTimeoutMs }) };
 }
 
 function withEnv(t, values) {
@@ -618,7 +619,7 @@ async function failingWaylandSmoke(t, tools, pattern, { strayLibrary = false } =
   const procRoot = join(dir, "proc");
   const runtime = waylandApp(dir, procRoot, { strayLibrary });
   writeFileSync(join(runtime, "libwayland-client.so.0"), "so");
-  await assert.rejects(runSmoke(waylandOptions(dir, out, procRoot, tools(dir))), pattern);
+  await assert.rejects(runSmoke(waylandOptions(dir, out, procRoot, { mayTimeOut: true, ...tools(dir) })), pattern);
   const results = JSON.parse(readFileSync(join(out, "results.json"), "utf8"));
   assert.equal(results.ok, false);
   assert.ok(results.results.some((line) => line.startsWith("FAIL  ") && pattern.test(line)), results.results.join("\n"));

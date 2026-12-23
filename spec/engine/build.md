@@ -912,8 +912,9 @@ process, so an imported Arc history keeps its old pages and the app reads up to 
 Chromium's automatic mode (ungoogled's `doh-changes` isn't applied; Helium's `dns-providers` adds providers to the
 upgrade table), WebRTC uses `default_public_interface_only` (`webrtc-default-handling-policy`), FedCM is on, and EV
 certificates show as in Chrome (ungoogled's `disable-fedcm-by-default` and `Remove-EV-certificates` aren't applied).
-Helium also adds fingerprinting noise (canvas, audio, hardware concurrency), reduced Accept-Language headers, a Global
-Privacy Control pref (off by default) and flags for ECH and QUIC v2, and turns `InfiniteTabsFreezing` on by default.
+Helium also adds fingerprinting noise (canvas, audio, hardware concurrency), a Global Privacy Control pref (off by
+default) and flags for ECH and QUIC v2, and turns `InfiniteTabsFreezing` on by default. Sites get the whole
+`Accept-Language` list, as in Chrome: Helium 0.23.4 no longer shortens it (imputnet/helium#3151).
 HTTPS-First in its balanced mode turns itself on by default (`HttpsFirstBalancedModeAutoEnable`): Helium's
 `prefer-https-by-default` did that until Chromium 157 made it the default. Inox's prefs, Safe Browsing compiled out (`safe_browsing_mode=0`), MV2 and no
 field trials are as before.
@@ -938,7 +939,7 @@ so its `chromium` may lag the others until a Windows engine is built from the ne
 to match the `[chromium] version` in `scripts/windows/engine/helium-pins.ini` at its own `source` commit; `--check`
 reads that commit with `git show` and only warns when the clone doesn't have it.
 
-The Upstream pins workflow (`.github/workflows/upstream.yml`) runs every Monday and compares the pins with the latest
+The Upstream pins workflow (`.github/workflows/upstream.yml`) runs every day and compares the pins with the latest
 published releases of helium-chromium, helium-macos, helium-linux and helium-windows and with `chromium_version.txt` at
 the newest helium-chromium release, with Chromium stable from chromiumdash as context. The published Windows engine
 gets its own line: the helium-windows that `helium-pins.ini` pins at `prebuilt.json`'s `source` commit, held to the

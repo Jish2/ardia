@@ -130,6 +130,31 @@ mod tests {
     }
 
     #[test]
+    fn a_waiter_hears_that_the_session_is_saved_when_only_its_daily_backup_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = DataDir::new(dir.path());
+        let fence = Arc::clone(data.fence());
+        let (store, _) = BrowserStore::open(data, LoadOptions::default()).unwrap();
+        let (reached, resume) = fence_tests::pause_next_daily_backup_in(dir.path());
+        store.hold_saves();
+        change(&store);
+        let heard = watch(&store);
+        store.release_saves();
+        reached.recv_timeout(WAIT).unwrap();
+        assert!(heard.try_recv().is_err());
+        assert!(fence.close(WAIT));
+        resume.send(()).unwrap();
+        assert_eq!(heard.recv_timeout(WAIT), Ok(true));
+        assert!(store.has_unsaved_changes(), "the backup is tried again");
+        let (saved, _) =
+            BrowserStore::open(DataDir::new(dir.path()), LoadOptions::default()).unwrap();
+        assert_eq!(
+            saved.snapshot().windows.len(),
+            store.snapshot().windows.len()
+        );
+    }
+
+    #[test]
     fn an_abandoned_store_never_says_saved() {
         let dir = tempfile::tempdir().unwrap();
         let (store, _) =

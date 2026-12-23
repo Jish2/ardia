@@ -6,6 +6,7 @@ import { availableParallelism } from "node:os";
 import { join } from "node:path";
 import { NEW_TAB_KEYS, PAGE_TYPING_KEYS, TYPED_TEXT, focusedSwayView, parseArgs, runSmoke, tryConnectUnix, typingProblem, verifyPagesAfterLeavePage, verifyWaylandChromeInput } from "./smoke-gpui.mjs";
 import { describe, test } from "node:test";
+import { endGroup } from "../lib/end-group.mjs";
 import { WTYPE_MODIFIER_KEYS, wtypeKeycodes, makeTempDir, alive, fakeSway, fakeSwaymsg, fakeWtype, swayTree, waylandApp, waylandOptions, failingWaylandSmoke, deafChromeOptions, toolClock, script } from "./smoke-gpui-fixtures.mjs";
 
 describe("isolated wayland input smoke scenarios", { concurrency: Math.min(4, availableParallelism()) }, () => {
@@ -293,11 +294,11 @@ test("sway focus alone never authorizes Ctrl+T, even when the virtual keyboard i
 });
 
 test("a virtual keyboard hold that starts slower than the readiness deadline still lets GPUI take the keyboard before Ctrl+T", async (t) => {
-  const dir = makeTempDir(t);
+  let hold = null;
+  const dir = makeTempDir(t, () => hold && endGroup(hold));
   const sway = { name: "wayland-1", runtimeDir: dir, ipc: join(dir, "sway-ipc.sock") };
   const tools = { swaymsg: fakeSwaymsg(dir), wtype: fakeWtype(dir, { slowStartMs: 2100 }), stageTimeoutMs: 2000, clock: toolClock(dir) };
-  const hold = spawn(tools.wtype, ["-"], { stdio: ["pipe", "ignore", "ignore"] });
-  t.after(() => hold.stdin.end());
+  hold = spawn(tools.wtype, ["-"], { stdio: ["pipe", "ignore", "ignore"] });
   const results = [];
   const listTabs = async () => (existsSync(join(dir, "chrome-keys")) ? [{}, {}] : [{}]);
   await verifyWaylandChromeInput({ sway, keyboardReady: () => existsSync(join(dir, "idle-keyboard")), listTabs, exited: () => null, results, tools });

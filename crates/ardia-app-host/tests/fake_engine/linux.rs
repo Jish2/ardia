@@ -131,6 +131,83 @@ pub(super) fn client_size(window: u64) -> [f64; 2] {
     [f64::from(geometry.width), f64::from(geometry.height)]
 }
 
+pub(super) fn shown_window(title: &str) -> Option<u64> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, MapState};
+    let (connection, screen) = x11rb::connect(None).expect("an X connection to look for a window");
+    let mut waiting = vec![connection.setup().roots[screen].root];
+    while let Some(window) = waiting.pop() {
+        let name = connection
+            .get_property(false, window, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 64)
+            .ok()
+            .and_then(|asked| asked.reply().ok())
+            .map(|reply| reply.value)
+            .unwrap_or_default();
+        let shown = || {
+            connection
+                .get_window_attributes(window)
+                .ok()
+                .and_then(|asked| asked.reply().ok())
+                .is_some_and(|attributes| attributes.map_state == MapState::VIEWABLE)
+        };
+        if name == title.as_bytes() && shown() {
+            return Some(u64::from(window));
+        }
+        if let Some(tree) = connection
+            .query_tree(window)
+            .ok()
+            .and_then(|asked| asked.reply().ok())
+        {
+            waiting.extend(tree.children);
+        }
+    }
+    None
+}
+
+pub(super) fn press_down_then_enter(window: u64) {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{
+        ConnectionExt as _, InputFocus, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+    };
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    const DOWN: u32 = 0xff54;
+    const RETURN: u32 = 0xff0d;
+    let window = u32::try_from(window).expect("an XID fits 32 bits");
+    let (connection, _) = x11rb::connect(None).expect("an X connection for the keys");
+    connection
+        .set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME)
+        .expect("focus the dialog")
+        .check()
+        .expect("the dialog took the focus");
+    super::pump_until("the dialog to have the keyboard", 10, || {
+        connection.get_input_focus().unwrap().reply().unwrap().focus == window
+    });
+    let setup = connection.setup();
+    let first = setup.min_keycode;
+    let count = setup.max_keycode - first + 1;
+    let map = connection
+        .get_keyboard_mapping(first, count)
+        .expect("ask for the keys")
+        .reply()
+        .expect("the keys");
+    for keysym in [DOWN, RETURN] {
+        let row = map
+            .keysyms
+            .chunks(usize::from(map.keysyms_per_keycode))
+            .position(|row| row.contains(&keysym))
+            .expect("the keyboard has the key");
+        let code = first + u8::try_from(row).unwrap();
+        for kind in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT] {
+            connection
+                .xtest_fake_input(kind, code, x11rb::CURRENT_TIME, x11rb::NONE, 0, 0, 0)
+                .expect("send the key")
+                .check()
+                .expect("the key was sent");
+        }
+    }
+    connection.flush().expect("flush the keys");
+}
+
 pub(super) fn close_natively(window: u64) {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt, EventMask};

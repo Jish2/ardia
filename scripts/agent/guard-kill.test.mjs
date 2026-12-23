@@ -5,10 +5,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
+import { SCRATCH_GIT_CONFIG } from "../lib/scratch-git.mjs";
 
 const guard = join(dirname(fileURLToPath(import.meta.url)), "guard-kill");
 
-const isolatedGit = { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+const isolatedGit = { GIT_CONFIG_GLOBAL: SCRATCH_GIT_CONFIG, GIT_CONFIG_NOSYSTEM: "1" };
 
 function verdict(command, env = { ...process.env, ...isolatedGit, ARDIA_AGENT_GUARDS: "1" }) {
   const run = spawnSync(guard, [], { input: JSON.stringify({ tool_input: { command } }), encoding: "utf8", env, cwd: tmpdir() });

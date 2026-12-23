@@ -26,28 +26,31 @@ export function gitIn(cwd) {
 
 const readable = (reason) => (typeof reason === "string" ? reason.replace(/[^\x20-\x7e]/g, " ").trim().slice(0, 120) : "");
 
-export function readLane(git) {
+export function lookAtLane(git) {
   const listed = git(["ls-remote", "--exit-code", "origin", BRANCH]);
-  if (listed.status === 2) return { mode: "normal" };
-  if (listed.status !== 0) return { mode: "normal", unread: listed.stderr };
+  if (listed.status === 2) return { lane: { mode: "normal" }, at: "" };
+  if (listed.status !== 0) return { lane: { mode: "normal", unread: listed.stderr || "git didn't answer" }, at: "" };
+  const at = listed.stdout.split(/\s/)[0];
   git(["fetch", ...WITHOUT_A_TRACE, "origin", BRANCH]);
-  const shown = git(["show", `${listed.stdout.split(/\s/)[0]}:lane.json`]);
+  const shown = git(["show", `${at}:lane.json`]);
   try {
     const { mode, reason, until } = JSON.parse(shown.stdout);
     const why = readable(reason);
-    if (mode === "release" && why && Number.isFinite(Date.parse(until))) return { mode, reason: why, until };
-    return { mode: "normal" };
+    if (mode === "release" && why && Number.isFinite(Date.parse(until))) return { lane: { mode, reason: why, until }, at };
+    return { lane: { mode: "normal" }, at };
   } catch {
-    return { mode: "normal", unread: shown.stderr || "lane.json isn't readable" };
+    return { lane: { mode: "normal", unread: shown.stderr || "lane.json isn't readable" }, at };
   }
 }
+
+export const readLane = (git) => lookAtLane(git).lane;
 
 export function held(lane, now) {
   const left = lane.mode === "release" ? Date.parse(lane.until) - now : 0;
   return left > 0 && left <= LONGEST_MINUTES * 60_000;
 }
 
-export function writeLane(git, lane) {
+export function writeLane(git, lane, seen) {
   const must = (args, input) => {
     const result = git(args, input);
     if (result.status !== 0) throw new Error(`git ${args[0]} failed: ${result.stderr}`);
@@ -56,7 +59,8 @@ export function writeLane(git, lane) {
   const blob = must(["hash-object", "-w", "--stdin"], `${JSON.stringify(lane)}\n`);
   const tree = must(["mktree"], `100644 blob ${blob}\tlane.json\n`);
   const commit = must(["commit-tree", tree, "-m", `CI lane: ${lane.mode}`]);
-  must(["push", "--quiet", "--no-verify", "origin", `+${commit}:${BRANCH}`]);
+  const unlessChanged = seen === undefined ? "--force" : `--force-with-lease=${BRANCH}:${seen}`;
+  must(["push", "--quiet", "--no-verify", unlessChanged, "origin", `${commit}:${BRANCH}`]);
 }
 
 export async function waitForLane(git, { now = Date.now, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), log = console.error } = {}) {

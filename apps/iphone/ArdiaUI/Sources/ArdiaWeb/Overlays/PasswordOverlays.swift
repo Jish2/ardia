@@ -1,6 +1,7 @@
 #if canImport(UIKit)
 import ArdiaDesign
 import SwiftUI
+import UIKit
 
 public struct PasswordSaveBanner: View {
   let offer: SaveOffer
@@ -116,22 +117,48 @@ public struct PasswordSaveBanner: View {
   }
 }
 
-public struct PasswordFillPill: View {
+public struct LoginOfferPill: ViewModifier {
+  let tab: WebTab
+  let bottomPadding: CGFloat
+
+  public init(tab: WebTab, bottomPadding: CGFloat) {
+    self.tab = tab
+    self.bottomPadding = bottomPadding
+  }
+
+  @State private var container = CGRect.zero
+  @State private var keyboardTop: CGFloat?
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  public func body(content: Content) -> some View {
+    let padding = LoginOfferPlacement.bottomPadding(resting: bottomPadding, container: container, keyboardTop: keyboardTop)
+    content
+      .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { container = $0 }
+      .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+        keyboardTop = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect)?.minY
+      }
+      .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboardTop = nil }
+      .overlay(alignment: .bottom) {
+        if let offer = tab.state.loginOffer, !LoginOfferPlacement.isCovered(tabID: tab.id, peekSourceID: tab.session?.peek?.sourceID) {
+          PasswordFillPill(offer: offer, fill: { tab.fill($0) }, dismiss: { tab.dismissLoginOffer() })
+            .padding(.bottom, padding)
+            .animation(Motion.layout.animation(reduceMotion: reduceMotion), value: padding)
+            .transition(.opacity)
+        }
+      }
+  }
+}
+
+struct PasswordFillPill: View {
   let offer: LoginOffer
   let fill: (SavedLogin) -> Void
   let dismiss: () -> Void
-
-  public init(offer: LoginOffer, fill: @escaping (SavedLogin) -> Void, dismiss: @escaping () -> Void) {
-    self.offer = offer
-    self.fill = fill
-    self.dismiss = dismiss
-  }
 
   @State private var offset = SpringAnimator(0, scale: 100)
   @State private var dragBase: Double?
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-  public var body: some View {
+  var body: some View {
     Group {
       if offer.logins.count == 1, let only = offer.logins.first {
         Button { fill(only) } label: { label }

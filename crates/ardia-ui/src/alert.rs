@@ -390,7 +390,15 @@ pub fn open_alert(
     on_choice: impl FnMut(usize, &mut App) -> AfterChoice + 'static,
     on_closed: impl FnOnce(&mut App) + 'static,
 ) -> anyhow::Result<WindowHandle<AlertView>> {
-    open_alert_with(cx, spec, default_palette, on_choice, on_closed)
+    let alert = open_alert_with(cx, spec, default_palette, on_choice, on_closed)?;
+    alert.update(cx, |_, window, cx| {
+        cx.observe_window_appearance(window, |view, window, cx| {
+            view.p = default_palette(window.appearance());
+            cx.notify();
+        })
+        .detach();
+    })?;
+    Ok(alert)
 }
 
 pub fn open_alert_with(
@@ -605,6 +613,26 @@ mod tests {
         cx.run_until_parked();
         let painted = handle.read_with(cx, |view, _| view.p.panel).expect("open");
         assert_eq!(painted, dark.panel);
+    }
+
+    #[gpui::test]
+    fn an_alert_of_its_own_follows_the_system_when_it_turns_dark(cx: &mut TestAppContext) {
+        let handle = cx
+            .update(|cx| open_alert(cx, spec(), |_, _| AfterChoice::Close, |_| {}))
+            .expect("opened");
+        cx.run_until_parked();
+        let visual = VisualTestContext::from_window(handle.into(), cx);
+        let painted = |visual: &VisualTestContext| {
+            handle
+                .read_with(visual, |view, _| view.p.panel)
+                .expect("open")
+        };
+        let light = default_palette(gpui::WindowAppearance::Light).panel;
+        assert_eq!(painted(&visual), light);
+        visual.simulate_appearance_change(gpui::WindowAppearance::Dark);
+        visual.run_until_parked();
+        let dark = default_palette(gpui::WindowAppearance::Dark).panel;
+        assert_eq!(painted(&visual), dark);
     }
 
     #[test]

@@ -16,6 +16,8 @@ mod fake_engine {
     #[cfg_attr(windows, path = "windows.rs")]
     mod platform;
 
+    mod first_start;
+
     #[derive(Clone, Debug)]
     struct HostCall {
         verb: String,
@@ -380,6 +382,50 @@ mod fake_engine {
             .collect()
     }
 
+    struct App {
+        start: ArdiaAppStartFn,
+        stop: ArdiaAppStopFn,
+        failure: ArdiaAppStartFailureTextFn,
+        library: libloading::Library,
+    }
+
+    impl App {
+        fn load() -> App {
+            let path = library_path();
+            let library = unsafe { platform::load_like_the_engine(&path) }.unwrap_or_else(|e| {
+                panic!(
+                    "{} didn't load: {e:?}{}",
+                    path.display(),
+                    platform::unresolved_imports(&path)
+                )
+            });
+            platform::check_pre_translate(&library);
+            App {
+                start: *unsafe { library.get(b"ArdiaAppStart\0") }.unwrap(),
+                stop: *unsafe { library.get(b"ArdiaAppStop\0") }.unwrap(),
+                failure: *unsafe { library.get(b"ArdiaAppStartFailureText\0") }.unwrap(),
+                library,
+            }
+        }
+
+        fn start(&self) {
+            let started = unsafe { (self.start)(table()) };
+            assert_eq!(
+                started,
+                ARDIA_APP_START_OK,
+                "the app refused to start: {}",
+                text(unsafe { (self.failure)() })
+            );
+        }
+
+        fn stop(&self) {
+            STOPPING.store(true, Ordering::Release);
+            TASKS.lock().unwrap().clear();
+            unsafe { (self.stop)() };
+            STOPPED.store(true, Ordering::Release);
+        }
+    }
+
     pub fn run() {
         #[cfg(unix)]
         if std::env::var_os("DISPLAY").is_none_or(|display| display.is_empty()) {
@@ -390,6 +436,10 @@ mod fake_engine {
             eprintln!("fake_engine: skipped, DISPLAY is not set");
             return;
         }
+        if first_start::run_named() {
+            return;
+        }
+        first_start::run_each_in_its_own_process();
         let data = tempfile::tempdir().expect("a scratch data folder");
         unsafe {
             std::env::set_var("ARDIA_DATA_DIR", data.path());
@@ -397,30 +447,12 @@ mod fake_engine {
             std::env::set_var("ARDIA_PROFILE", "trace");
         }
         *UI_THREAD.lock().unwrap() = Some(std::thread::current().id());
-        let path = library_path();
-        let library = unsafe { platform::load_like_the_engine(&path) }.unwrap_or_else(|e| {
-            panic!(
-                "{} didn't load: {e:?}{}",
-                path.display(),
-                platform::unresolved_imports(&path)
-            )
-        });
-        let abi: ArdiaAppAbiVersionFn = *unsafe { library.get(b"ArdiaAppAbiVersion\0") }.unwrap();
-        let start: ArdiaAppStartFn = *unsafe { library.get(b"ArdiaAppStart\0") }.unwrap();
-        let stop: ArdiaAppStopFn = *unsafe { library.get(b"ArdiaAppStop\0") }.unwrap();
-        let failure: ArdiaAppStartFailureTextFn =
-            *unsafe { library.get(b"ArdiaAppStartFailureText\0") }.unwrap();
-        platform::check_pre_translate(&library);
+        let app = App::load();
+        let abi: ArdiaAppAbiVersionFn =
+            *unsafe { app.library.get(b"ArdiaAppAbiVersion\0") }.unwrap();
 
         assert_eq!(unsafe { abi() }, ARDIA_APP_ABI_VERSION);
-        let table = table();
-        let started = unsafe { start(table) };
-        assert_eq!(
-            started,
-            ARDIA_APP_START_OK,
-            "the app refused to start: {}",
-            text(unsafe { failure() })
-        );
+        app.start();
         eprintln!("fake_engine: started");
 
         pump_until("a window to attach", 60, || {
@@ -616,18 +648,15 @@ mod fake_engine {
         );
         eprintln!("fake_engine: the last window closed and the app kept running");
 
-        let again = unsafe { start(table) };
+        let again = unsafe { (app.start)(table()) };
         assert_ne!(again, ARDIA_APP_START_OK, "a second start is refused");
         assert!(
-            !text(unsafe { failure() }).is_empty(),
+            !text(unsafe { (app.failure)() }).is_empty(),
             "a refused start says why"
         );
 
         let stopping = Instant::now();
-        STOPPING.store(true, Ordering::Release);
-        TASKS.lock().unwrap().clear();
-        unsafe { stop() };
-        STOPPED.store(true, Ordering::Release);
+        app.stop();
         assert!(
             stopping.elapsed() < Duration::from_secs(15),
             "stop returned promptly"
@@ -670,7 +699,7 @@ mod fake_engine {
             off.is_empty(),
             "the app called the engine off its UI thread: {off:?}"
         );
-        std::mem::forget(library);
+        std::mem::forget(app);
         std::mem::forget(data);
         eprintln!("fake_engine: all checks passed");
     }

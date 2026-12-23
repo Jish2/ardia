@@ -22,11 +22,11 @@ use serde_json::Value;
 
 use crate::common::{fresh_store, poll_until};
 
-struct FakePeers(ControlPeer);
+struct FakePeers(ControlPeer, u32);
 
 impl PeerSource for FakePeers {
     fn identify(&self, _: std::os::fd::RawFd) -> Option<(ControlPeer, PeerToken)> {
-        Some((self.0.clone(), PeerToken([0, 0, 0, 0, 0, 4242, 0, 1])))
+        Some((self.0.clone(), PeerToken([0, 0, 0, 0, 0, self.1, 0, 1])))
     }
 
     fn alive(&self, _: &PeerToken) -> bool {
@@ -75,7 +75,7 @@ impl Rig {
         app.start();
         app.pump();
         app.set_control_policy(policy);
-        app.set_control_peers(Arc::new(FakePeers(peer)));
+        app.set_control_peers(Arc::new(FakePeers(peer, 4242)));
         assert!(app.store().snapshot().settings.cli_control);
         let server =
             ControlServer::start(dir.path().join("ArdiaControl.sock"), &app).expect("server");
@@ -281,6 +281,52 @@ fn dont_allow_refuses_and_stays_quiet_for_the_next_try() {
     refused_with(rig.reply(&got), Outcome::Deny);
     let again = rig.ask_status();
     refused_with(rig.reply(&again), Outcome::Quiet);
+    assert!(load(rig.file(), now_seconds()).entries.is_empty());
+}
+
+fn refusal_text(rig: &Rig, got: &Receiver<Option<Value>>) -> String {
+    let reply = rig.reply(got).expect("a refusal line");
+    assert_eq!(reply["error"]["code"], "refused");
+    reply["error"]["message"].as_str().expect("text").to_owned()
+}
+
+#[test]
+fn after_dont_allow_a_script_waits_and_after_a_second_one_its_tool_does() {
+    let python = ControlPeer {
+        signer: Signer::Other,
+        identifier: None,
+        path: Some("/usr/bin/python3".into()),
+        ..agent()
+    };
+    let rig = Rig::with_peer(Policy::default(), python.clone());
+    let run = |process| {
+        rig.app
+            .set_control_peers(Arc::new(FakePeers(python.clone(), process)));
+        rig.ask_status()
+    };
+    let refuse = |got: &Receiver<Option<Value>>| {
+        let question = rig.question();
+        assert_eq!(question.name, "python3");
+        let no = question.cancel_choice();
+        rig.app
+            .answer_control_peer(question.ask, PromptResult::Chose(Some(no)));
+        assert_eq!(refusal_text(&rig, got), refusal(Outcome::Deny));
+    };
+    refuse(&run(1));
+    assert_eq!(
+        refusal_text(&rig, &run(1)),
+        refusal(Outcome::Quiet),
+        "the same script isn't asked about again"
+    );
+    refuse(&run(2));
+    let told = refusal_text(&rig, &run(3));
+    let wait = told
+        .strip_prefix(
+            "You chose Don't Allow for another program run by python3. Ardia can ask again in ",
+        )
+        .and_then(|rest| rest.split_once(" second"))
+        .and_then(|(seconds, _)| seconds.parse::<u32>().ok());
+    assert!(matches!(wait, Some(1..=30)), "{told}");
     assert!(load(rig.file(), now_seconds()).entries.is_empty());
 }
 

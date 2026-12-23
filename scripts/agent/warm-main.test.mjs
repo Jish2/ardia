@@ -36,6 +36,7 @@ import {
   warmPaths,
   withCargoPath,
 } from "./warm-main-lib.mjs";
+import "../lib/scratch-git.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const cli = path.join(here, "warm-main");

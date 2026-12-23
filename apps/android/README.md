@@ -109,6 +109,10 @@ Releases go through the Android Release workflow (or the paired Mobile Release w
   artifact.
 - `scripts/release-plan` turns the version into the versionName and versionCode with
   `apps/android/scripts/android-version.ts` and refuses any version at or below a published `android-v` tag.
+- Publishing the draft points ardia.dev at it: `android-site.yml` starts a site deploy from `main`, and every site
+  deploy from CI runs `site-version.mjs --published`, which picks the newest published stable `android-v` release
+  whose APK is uploaded. GitHub runs the workflow from the release's own commit, so for a tag older than
+  `android-site.yml`, or after deleting or unpublishing a release, run `gh workflow run deploy.yml -f service=site`.
 
 To build and check a release locally, start from a clean checkout of the commit:
 

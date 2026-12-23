@@ -36,7 +36,7 @@ jobs:
             apps/site/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       - run: pnpm -C apps/site install --frozen-lockfile
-      - name: Resolve published Windows and Linux downloads
+      - name: Resolve published Windows, Linux and Android downloads
         run: node .agents/skills/release/scripts/site-version.mjs --published
         env:
           GH_TOKEN: ${{ github.token }}

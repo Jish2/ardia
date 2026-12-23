@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { cli, gitIn, held, readLane, waitForLane, writeLane } from "./ci-lane.mjs";
+import "../lib/scratch-git.mjs";
 
 const START = Date.parse("2026-12-22T03:00:00Z");
 

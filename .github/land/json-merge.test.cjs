@@ -5,6 +5,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 const jsonMerge = require("./json-merge.cjs");
+require("../../scripts/lib/scratch-git.mjs");
 
 const REPO = path.resolve(__dirname, "..", "..");
 

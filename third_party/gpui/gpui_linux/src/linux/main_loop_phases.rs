@@ -41,47 +41,38 @@ impl EventSource for MainLoopPhases {
 
 #[cfg(test)]
 pub(crate) mod observed {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::{Mutex, MutexGuard, Once, PoisonError};
+    use std::cell::Cell;
+    use std::sync::Once;
 
     use gpui::main_loop::{MainLoopObserver, observe_main_loop};
 
-    static WOKE: AtomicU32 = AtomicU32::new(0);
-    static WAITING: AtomicU32 = AtomicU32::new(0);
-    static SERIAL: Mutex<()> = Mutex::new(());
+    thread_local! {
+        static WOKE: Cell<u32> = const { Cell::new(0) };
+        static WAITING: Cell<u32> = const { Cell::new(0) };
+    }
     static INSTALL: Once = Once::new();
 
     pub(crate) struct Turns {
-        _serial: MutexGuard<'static, ()>,
         woke: u32,
         waiting: u32,
     }
 
     impl Turns {
         pub(crate) fn since(&self) -> (u32, u32) {
-            (
-                WOKE.load(Ordering::SeqCst) - self.woke,
-                WAITING.load(Ordering::SeqCst) - self.waiting,
-            )
+            (WOKE.get() - self.woke, WAITING.get() - self.waiting)
         }
     }
 
     pub(crate) fn watch() -> Turns {
         INSTALL.call_once(|| {
             assert!(observe_main_loop(MainLoopObserver {
-                woke: || {
-                    WOKE.fetch_add(1, Ordering::SeqCst);
-                },
-                waiting: || {
-                    WAITING.fetch_add(1, Ordering::SeqCst);
-                },
+                woke: || WOKE.set(WOKE.get() + 1),
+                waiting: || WAITING.set(WAITING.get() + 1),
             }));
         });
-        let serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         Turns {
-            _serial: serial,
-            woke: WOKE.load(Ordering::SeqCst),
-            waiting: WAITING.load(Ordering::SeqCst),
+            woke: WOKE.get(),
+            waiting: WAITING.get(),
         }
     }
 }

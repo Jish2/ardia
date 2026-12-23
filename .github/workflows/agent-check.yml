@@ -91,7 +91,9 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           path: .agent-check-tools
-          sparse-checkout: /scripts/ci/
+          sparse-checkout: |
+            /scripts/ci/
+            /scripts/linux/apt-install.sh
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - run: echo /.agent-check-tools/ >> .git/info/exclude

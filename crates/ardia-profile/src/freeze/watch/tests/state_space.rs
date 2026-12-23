@@ -215,22 +215,25 @@ enum Event {
     Begins,
     TwoSeconds,
     TenSeconds,
+    Sleeps,
     Ends,
     Reports,
     SharingOn,
     SharingOff,
 }
 
-const EVENTS: [Event; 7] = [
+const EVENTS: [Event; 8] = [
     Event::Begins,
     Event::TwoSeconds,
     Event::TenSeconds,
+    Event::Sleeps,
     Event::Ends,
     Event::Reports,
     Event::SharingOn,
     Event::SharingOff,
 ];
 const NOTE_DEPTH: usize = 7;
+const NIGHT_MS: u64 = 60_000;
 
 struct Stretch {
     frames: String,
@@ -303,7 +306,7 @@ impl Session {
     fn looks(&mut self, after_ms: u64) {
         self.clock
             .advance(std::time::Duration::from_millis(after_ms));
-        turn(now_ns(), &mut self.fake);
+        turn(record::turn_now_ns(), &mut self.fake);
     }
 
     fn reports(&mut self) {
@@ -339,6 +342,10 @@ impl Session {
                     self.looks(after_ms);
                 }
                 self.stretch.as_mut().unwrap().seconds = 10;
+            }
+            (Event::Sleeps, Some(_)) => {
+                record::slept_for_tests(NIGHT_MS * MS);
+                self.looks(NIGHT_MS);
             }
             (Event::Ends, Some(_)) => {
                 self.clock.advance(std::time::Duration::from_millis(1));
@@ -389,7 +396,7 @@ fn explore_notes(dir: &std::path::Path, path: &mut Vec<Event>, noted: &mut u64) 
         return reached;
     }
     for event in EVENTS {
-        if event == Event::Reports && path.last() == Some(&event) {
+        if matches!(event, Event::Reports | Event::Sleeps) && path.last() == Some(&event) {
             continue;
         }
         let mut session = Session::new(dir);

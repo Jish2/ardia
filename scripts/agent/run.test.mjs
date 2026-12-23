@@ -1,16 +1,21 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { homedir, hostname, tmpdir } from "node:os";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import "../lib/scratch-git.mjs";
+import { endCiStatusWatchers, scratchFolder } from "../lib/ci-status-watchers.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const canLock = process.platform !== "win32" && spawnSync("bash", ["-c", "command -v lockf || command -v flock"]).status === 0;
-const scratch = realpathSync(mkdtempSync(join(tmpdir(), "agent-run-test-")));
-test.after(() => rmSync(scratch, { recursive: true, force: true }));
+const scratch = scratchFolder("agent-run-test-");
+test.after(async () => {
+  await endCiStatusWatchers(scratch);
+  rmSync(scratch, { recursive: true, force: true });
+});
 
 const repo = join(scratch, "repo");
 const origin = join(scratch, "origin.git");
@@ -1189,4 +1194,109 @@ test("a CI run waits for the release lane before it pushes or dispatches anythin
   } finally {
     rmSync(lane, { force: true });
   }
+});
+
+function privateWork(t, name) {
+  const checkout = join(scratch, name);
+  git("worktree", "add", "-q", "-b", name, checkout, "origin/main");
+  t.after(() => git("worktree", "remove", "--force", checkout));
+  const inside = (...args) => execFileSync("git", ["-C", checkout, ...author, ...args], { encoding: "utf8" }).trim();
+  const run = (args = ["--ci", "--", "true"], cwd = checkout) => {
+    const ghBefore = logSize(ghLog);
+    const pushes = join(scratch, `${name}-pushes`);
+    rmSync(pushes, { force: true });
+    const hook = join(origin, "hooks", "post-receive");
+    writeFileSync(hook, `#!/bin/sh\ncat >> "${pushes}"\n`);
+    chmodSync(hook, 0o755);
+    const result = spawnSync(join(checkout, "scripts", "agent", "run"), args, { cwd, env: env({ FAKE_GH_SIGNED_IN: "1", FAKE_GH_CONCLUSION: "success" }), encoding: "utf8", timeout: 60_000 });
+    rmSync(hook, { force: true });
+    return { ...result, pushed: logTail(pushes, 0), dispatched: /dispatches/.test(logTail(ghLog, ghBefore)) };
+  };
+  return { checkout, inside, run };
+}
+
+function assertRefused(result, reason) {
+  assert.equal(result.status, 65, result.stderr);
+  assert.match(result.stderr, reason);
+  assert.match(result.stderr, /clean worktree .*--host/);
+  assert.equal(result.pushed, "", "nothing reached origin");
+  assert.equal(result.dispatched, false, "no CI run started");
+}
+
+test("a file named PRIVATE anywhere in the worktree keeps it from CI, ignored or not", { skip: !canLock && "needs lockf or flock" }, (t) => {
+  const { checkout, inside, run } = privateWork(t, "private-file");
+  const folder = join(checkout, "crates", "ardia-ui", "src");
+  for (const [marker, cwd] of [["PRIVATE", checkout], ["PRIVATE", folder], ["crates/PRIVATE", folder], ["crates/ardia-ui/src/PRIVATE", checkout]]) {
+    writeFileSync(join(checkout, marker), "");
+    assertRefused(run(undefined, cwd), new RegExp(`^run: +file ${marker}$`, "m"));
+    rmSync(join(checkout, marker));
+  }
+  writeFileSync(join(checkout, ".gitignore"), "/target\nPRIVATE\n");
+  writeFileSync(join(checkout, "crates", "PRIVATE"), "");
+  assert.equal(inside("check-ignore", "crates/PRIVATE"), "crates/PRIVATE");
+  assertRefused(run(), /^run: +file crates\/PRIVATE$/m);
+  rmSync(join(checkout, "crates", "PRIVATE"));
+  mkdirSync(join(checkout, "target"));
+  writeFileSync(join(checkout, "target", "PRIVATE"), "");
+  assertRefused(run(), /^run: +file target\/PRIVATE$/m);
+  rmSync(join(checkout, "target", "PRIVATE"));
+  const passed = run();
+  assert.equal(passed.status, 0, passed.stderr);
+  assert.match(passed.pushed, /refs\/heads\/agent-check\//, "the same worktree goes to CI without the file");
+});
+
+test("a file named PRIVATE in the main checkout above a nested worktree keeps it from CI", { skip: !canLock && "needs lockf or flock" }, (t) => {
+  const { run } = privateWork(t, join("repo", "target", "nested"));
+  const marker = join(repo, "target", "PRIVATE");
+  t.after(() => rmSync(marker, { force: true }));
+  writeFileSync(marker, "");
+  assertRefused(run(), new RegExp(`^run: +file ${marker}$`, "m"));
+});
+
+test("a commit that isn't on origin with a line starting with Private: keeps the worktree from CI", { skip: !canLock && "needs lockf or flock" }, (t) => {
+  const { inside, run } = privateWork(t, "private-commit");
+  inside("commit", "-q", "--allow-empty", "-m", "Not marked", "-m", "This mentions Private: in the middle of a line");
+  assert.equal(run().status, 0);
+  inside("commit", "-q", "--allow-empty", "-m", "Plain subject", "-m", "Private: words that stay here");
+  const marked = inside("rev-parse", "--short", "HEAD");
+  inside("commit", "-q", "--allow-empty", "-m", "A later commit");
+  const refused = run();
+  assertRefused(refused, new RegExp(`^run: +commit ${marked} `, "m"));
+  assert.doesNotMatch(refused.stderr, /words that stay here/);
+  inside("push", "-q", "origin", "HEAD:refs/heads/already-public");
+  t.after(() => git("push", "-q", "origin", "--delete", "already-public"));
+  assert.equal(run().status, 0, "a commit that is already on origin gives nothing new away");
+});
+
+test("private work still runs on another Mac with --host", { skip: !canLock && "needs lockf or flock" }, (t) => {
+  const { checkout, run } = privateWork(t, "private-host");
+  remoteMac("mini-private");
+  writeFileSync(join(checkout, "PRIVATE"), "");
+  const result = run(["--host", "mini-private", "--", "bash", "-c", "exit 4"]);
+  assert.equal(result.status, 4, result.stderr);
+  assert.equal(result.pushed, "");
+  assert.equal(result.dispatched, false);
+});
+
+test("before the push it lists the uncommitted files it publishes, in one short block", { skip: !canLock && "needs lockf or flock" }, (t) => {
+  const { checkout, inside, run } = privateWork(t, "public-list");
+  const clean = run();
+  assert.equal(clean.status, 0, clean.stderr);
+  assert.doesNotMatch(clean.stderr, /about to publish/);
+  inside("commit", "-q", "--allow-empty", "-m", "Local only");
+  writeFileSync(join(checkout, "Cargo.toml"), "[workspace]\nmembers = []\n");
+  writeFileSync(join(checkout, "notes.txt"), "new\n");
+  const few = run();
+  assert.match(few.stderr, /about to publish on agent-check\/\S+ \(uncommitted files: 2, commits that aren't on origin: 1\)\nrun: +M\tCargo\.toml\nrun: +A\tnotes\.txt\n/);
+  for (let i = 0; i < 30; i++) writeFileSync(join(checkout, `many-${i}.txt`), "new\n");
+  const many = run();
+  assert.match(many.stderr, /\(uncommitted files: 32,/);
+  assert.equal(many.stderr.match(/^run: +[AM]\t/gm).length, 20);
+  assert.match(many.stderr, /^run: +and 12 more$/m);
+});
+
+test("--help says what keeps a run from the public branch", () => {
+  const { stdout } = spawnSync(runScript, ["--help"], { cwd: repo, env: env(), encoding: "utf8", timeout: 10_000 });
+  assert.match(stdout, /stops with 65 when a file named PRIVATE/);
+  assert.match(stdout, /message line starting with "Private:"/);
 });

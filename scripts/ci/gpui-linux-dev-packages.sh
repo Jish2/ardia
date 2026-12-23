@@ -40,14 +40,9 @@ dpkg_options=(--force-unsafe-io --auto-deconfigure
   '--path-include=/usr/share/doc/*/copyright'
   '--path-exclude=/usr/share/man/*'
   '--path-exclude=/usr/share/info/*')
-installed() {
-  local package
-  for package in "${libraries[@]}"; do
-    [ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null)" = installed ] || return 1
-  done
-}
+installed() { bash "$(dirname "${BASH_SOURCE[0]}")/../linux/apt-install.sh" --installed "$@"; }
 install_cached() {
-  if [ "$(dpkg-query -W -f='${db:Status-Status}' liboss4-salsa-asound2 2>/dev/null)" = installed ]; then
+  if installed liboss4-salsa-asound2 2>/dev/null; then
     "${dpkg_cmd[@]}" dpkg --purge --force-depends liboss4-salsa-asound2
   fi
   "${dpkg_cmd[@]}" dpkg "${dpkg_options[@]}" -i "${cached[@]}"
@@ -61,7 +56,7 @@ elif [ "$runtime" = 0 ] && (( ${#stale[@]} )); then
   rm -f "$archives"/*.deb "$archives/.packages"
 fi
 cached=("$archives"/*.deb)
-if (( ${#cached[@]} )) && install_cached && installed; then
+if (( ${#cached[@]} )) && install_cached && installed "${libraries[@]}"; then
   printf '%s\n' "$want" > "$archives/.packages"
   exit 0
 fi
@@ -80,5 +75,5 @@ cached=("$archives"/*.deb)
 if (( ${#cached[@]} )); then
   install_cached
 fi
-installed
+installed "${libraries[@]}"
 printf '%s\n' "$want" > "$archives/.packages"

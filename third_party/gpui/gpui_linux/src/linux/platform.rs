@@ -1,5 +1,5 @@
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     env,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
@@ -32,7 +32,9 @@ use xkbcommon::xkb::{self, Keycode, Keysym, State};
 
 use crate::linux::{
     ATTACHED_NEEDS_X11, Backend, DisplayConnection, FdInterest, HeadlessConnection, HostLoop,
-    HostWatch, LinuxDispatcher, PriorityQueueCalloopReceiver, select_backend,
+    HostWatch, LinuxDispatcher, PriorityQueueCalloopReceiver,
+    host_turn::{HOST_SHARE, HostTurn, HostTurnEnd, TurnLimit, is_readable},
+    select_backend,
 };
 use gpui::{
     Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle,
@@ -354,6 +356,9 @@ struct AttachedLoop {
     watch: Cell<Option<HostWatch>>,
     launched: Cell<bool>,
     suspended: Cell<bool>,
+    host_turn: OnceCell<HostTurn>,
+    host_turn_failed: Cell<bool>,
+    clock: Cell<fn() -> std::time::Instant>,
     quit: Cell<AttachedQuit>,
 }
 
@@ -478,6 +483,9 @@ impl LinuxPlatform {
                 watch: Cell::new(None),
                 launched: Cell::new(false),
                 suspended: Cell::new(false),
+                host_turn: OnceCell::new(),
+                host_turn_failed: Cell::new(false),
+                clock: Cell::new(std::time::Instant::now),
                 quit: Cell::new(AttachedQuit::Idle),
             });
             platform
@@ -519,6 +527,8 @@ impl LinuxPlatform {
             return;
         };
         let _turn = gpui::main_loop::main_loop_turn();
+        let clock = attached.clock.get();
+        let began = clock();
         match attached.event_loop.try_borrow_mut() {
             Ok(mut event_loop) => {
                 let Some(event_loop) = event_loop.as_mut() else {
@@ -549,6 +559,77 @@ impl LinuxPlatform {
         self.apply_pending_mode();
         if attached.suspended.get() {
             self.resume_host_watch();
+        } else if attached.watch.get().is_some()
+            && clock().saturating_duration_since(began) >= HOST_SHARE
+            && is_readable(attached.fd)
+        {
+            self.begin_host_turn(attached);
+        }
+    }
+
+    fn begin_host_turn(&self, attached: &AttachedLoop) {
+        let begun = Self::host_turn(attached).and_then(|host_turn| Ok(host_turn.begin()?));
+        let turn = match begun {
+            Ok(turn) => turn,
+            Err(error) => {
+                if !attached.host_turn_failed.replace(true) {
+                    log::error!("{error:#}; trying again after the next long turn");
+                }
+                return;
+            }
+        };
+        attached.host_turn_failed.set(false);
+        if let Some(watch) = attached.watch.take() {
+            attached.host.unwatch(watch);
+        }
+        let this = attached.this.clone();
+        attached.host.post_task(
+            std::time::Duration::ZERO,
+            Box::new(move || {
+                if let Some(platform) = this.upgrade() {
+                    platform.end_host_turn(HostTurnEnd::Task(turn));
+                }
+            }),
+        );
+    }
+
+    fn host_turn(attached: &AttachedLoop) -> anyhow::Result<&HostTurn> {
+        if let Some(host_turn) = attached.host_turn.get() {
+            return Ok(host_turn);
+        }
+        let host_turn = Self::new_host_turn(attached)?;
+        Ok(attached.host_turn.get_or_init(|| host_turn))
+    }
+
+    fn new_host_turn(attached: &AttachedLoop) -> anyhow::Result<HostTurn> {
+        let limit = TurnLimit::new().context("no timer for the host's turns")?;
+        let this = attached.this.clone();
+        let watch = attached
+            .host
+            .watch_fd(
+                limit.fd(),
+                FdInterest::READABLE,
+                Box::new(move || {
+                    if let Some(platform) = this.upgrade() {
+                        platform.end_host_turn(HostTurnEnd::Limit);
+                    }
+                }),
+            )
+            .context("the host loop can't watch the limit of its turns")?;
+        Ok(HostTurn::new(limit, watch))
+    }
+
+    fn end_host_turn(&self, by: HostTurnEnd) {
+        let Some(attached) = self.attached.as_ref() else {
+            return;
+        };
+        if !attached.host_turn.get().is_some_and(|turn| turn.end(by)) {
+            return;
+        }
+        match self.watch_host_loop() {
+            Ok(()) if is_readable(attached.fd) => {}
+            Ok(()) => self.common.borrow().signal.wakeup(),
+            Err(error) => Self::retry_host_watch(attached, error),
         }
     }
 
@@ -573,18 +654,21 @@ impl LinuxPlatform {
                     }),
                 );
             }
-            Err(error) => {
-                log::error!("{error:#}; trying again");
-                attached.host.post_task(
-                    HOST_WATCH_RETRY,
-                    Box::new(move || {
-                        if let Some(platform) = this.upgrade() {
-                            platform.resume_host_watch();
-                        }
-                    }),
-                );
-            }
+            Err(error) => Self::retry_host_watch(attached, error),
         }
+    }
+
+    fn retry_host_watch(attached: &AttachedLoop, error: anyhow::Error) {
+        log::error!("{error:#}; trying again");
+        let this = attached.this.clone();
+        attached.host.post_task(
+            HOST_WATCH_RETRY,
+            Box::new(move || {
+                if let Some(platform) = this.upgrade() {
+                    platform.resume_host_watch();
+                }
+            }),
+        );
     }
 
     fn try_quit_attached(&self) {
@@ -859,6 +943,9 @@ impl Drop for LinuxPlatform {
         if let Some(attached) = self.attached.as_ref() {
             if let Some(watch) = attached.watch.take() {
                 attached.host.unwatch(watch);
+            }
+            if let Some(turn) = attached.host_turn.get() {
+                attached.host.unwatch(turn.limit_watch);
             }
             attached.event_loop.borrow_mut().take();
         }
@@ -2126,6 +2213,395 @@ mod tests {
         assert_eq!(turns.since(), (1, 1));
         platform.dispatch_attached();
         assert_eq!(turns.since(), (2, 2));
+    }
+
+    type LoopWatch = (u64, std::os::fd::RawFd, Rc<RefCell<Box<dyn FnMut()>>>);
+    type HostTask = Box<dyn FnOnce()>;
+
+    #[derive(Default)]
+    struct TurnHost {
+        minted: Cell<u64>,
+        watches: RefCell<Vec<LoopWatch>>,
+        tasks: RefCell<std::collections::VecDeque<HostTask>>,
+        refusals: Cell<usize>,
+        stopped: Cell<bool>,
+    }
+
+    impl crate::linux::HostLoop for TurnHost {
+        fn watch_fd(
+            &self,
+            fd: std::os::fd::RawFd,
+            _: crate::linux::FdInterest,
+            callback: Box<dyn FnMut()>,
+        ) -> anyhow::Result<crate::linux::HostWatch> {
+            anyhow::ensure!(!self.stopped.get(), "stopping");
+            if self.refusals.get() > 0 {
+                self.refusals.set(self.refusals.get() - 1);
+                anyhow::bail!("refused");
+            }
+            self.minted.set(self.minted.get() + 1);
+            self.watches.borrow_mut().push((
+                self.minted.get(),
+                fd,
+                Rc::new(RefCell::new(callback)),
+            ));
+            Ok(crate::linux::HostWatch(self.minted.get()))
+        }
+
+        fn unwatch(&self, watch: crate::linux::HostWatch) {
+            self.watches
+                .borrow_mut()
+                .retain(|(id, _, _)| *id != watch.0);
+        }
+
+        fn post_task(&self, _: std::time::Duration, task: Box<dyn FnOnce()>) {
+            if !self.stopped.get() {
+                self.tasks.borrow_mut().push_back(task);
+            }
+        }
+
+        fn request_quit(&self) {}
+    }
+
+    impl TurnHost {
+        fn watches_of(&self, fd: std::os::fd::RawFd) -> usize {
+            self.watches
+                .borrow()
+                .iter()
+                .filter(|(_, watched, _)| *watched == fd)
+                .count()
+        }
+
+        fn run_watch_of(&self, wanted: impl Fn(std::os::fd::RawFd) -> bool) {
+            let callback = self
+                .watches
+                .borrow()
+                .iter()
+                .find(|(_, fd, _)| wanted(*fd) && is_readable(*fd))
+                .map(|(_, _, callback)| callback.clone());
+            if let Some(callback) = callback
+                && let Ok(mut callback) = callback.try_borrow_mut()
+            {
+                callback();
+            }
+        }
+
+        fn run_task(&self) {
+            let task = self.tasks.borrow_mut().pop_front();
+            if let Some(task) = task {
+                task();
+            }
+        }
+    }
+
+    thread_local! {
+        static NOW: Cell<std::time::Instant> = Cell::new(std::time::Instant::now());
+    }
+
+    const LATE: std::time::Duration = std::time::Duration::from_millis(20);
+
+    struct LateFrames {
+        takes: Rc<Cell<std::time::Duration>>,
+        host: Rc<TurnHost>,
+        platform: Rc<LinuxPlatform>,
+        due: Rc<Cell<bool>>,
+        frames: Rc<Cell<usize>>,
+        during_frame: Rc<RefCell<Option<HostTask>>>,
+        next_frame: calloop::ping::Ping,
+    }
+
+    impl LateFrames {
+        fn new() -> Self {
+            let host = Rc::new(TurnHost::default());
+            let platform = LinuxPlatform::attached_shell(host.clone(), WindowingModes::HEADLESS);
+            let (next_frame, frame_due) = calloop::ping::make_ping().unwrap();
+            platform.attached.as_ref().unwrap().clock.set(|| NOW.get());
+            let takes = Rc::new(Cell::new(LATE));
+            let due = Rc::new(Cell::new(false));
+            let frames = Rc::new(Cell::new(0));
+            let during_frame = Rc::new(RefCell::new(None::<HostTask>));
+            platform
+                .loop_handle
+                .insert_source(frame_due, {
+                    let (due, frames, takes) = (due.clone(), frames.clone(), takes.clone());
+                    let (during_frame, next_frame) = (during_frame.clone(), next_frame.clone());
+                    move |_, _, _| {
+                        frames.set(frames.get() + 1);
+                        NOW.set(NOW.get() + takes.get());
+                        let during_frame = during_frame.borrow_mut().take();
+                        if let Some(during_frame) = during_frame {
+                            during_frame();
+                        }
+                        if due.get() {
+                            next_frame.ping();
+                        }
+                    }
+                })
+                .unwrap();
+            platform.watch_host_loop().unwrap();
+            Self {
+                takes,
+                host,
+                platform,
+                due,
+                frames,
+                during_frame,
+                next_frame,
+            }
+        }
+
+        fn loop_fd(&self) -> std::os::fd::RawFd {
+            self.platform.attached.as_ref().unwrap().fd
+        }
+
+        fn host_turn(&self) -> Option<&HostTurn> {
+            self.platform.attached.as_ref().unwrap().host_turn.get()
+        }
+
+        fn is_paused(&self) -> bool {
+            self.host_turn().is_some_and(HostTurn::is_running)
+        }
+
+        fn start(&self) {
+            self.due.set(true);
+            self.next_frame.ping();
+        }
+
+        fn run_loop(&self) {
+            let fd = self.loop_fd();
+            self.host.run_watch_of(|watched| watched == fd);
+        }
+
+        fn run_limit(&self) {
+            if self.is_paused() {
+                self.host_turn().unwrap().run_out();
+            }
+            let fd = self.loop_fd();
+            self.host.run_watch_of(|watched| watched != fd);
+        }
+
+        fn assert_comes_back(&self, after: &str) {
+            let watched = self.host.watches_of(self.loop_fd());
+            assert!(watched <= 1, "{after}: the loop is watched twice");
+            assert!(
+                watched == 1 || self.is_paused() || !self.host.tasks.borrow().is_empty(),
+                "{after}: nothing brings the loop back"
+            );
+        }
+
+        fn settle(&self, after: &str) {
+            self.host.refusals.set(0);
+            let frames = self.frames.get();
+            for _ in 0..12 {
+                self.run_loop();
+                self.host.run_task();
+            }
+            assert!(self.frames.get() > frames, "{after}: frames stopped");
+            self.due.set(false);
+            for _ in 0..12 {
+                self.run_loop();
+                self.host.run_task();
+            }
+            assert_eq!(self.host.watches_of(self.loop_fd()), 1, "{after}");
+            assert!(!self.is_paused(), "{after}: still paused with nothing due");
+            assert!(self.host.tasks.borrow().is_empty(), "{after}: tasks left");
+        }
+    }
+
+    #[test]
+    fn a_late_frame_lets_the_hosts_waiting_work_run_before_the_next_one() {
+        let late = LateFrames::new();
+        late.start();
+        let frames_when_it_ran = Rc::new(Cell::new(None));
+        for expected in 1..=20 {
+            for _ in 0..3 {
+                crate::linux::HostLoop::post_task(
+                    &*late.host,
+                    std::time::Duration::ZERO,
+                    Box::new({
+                        let (ran, frames) = (frames_when_it_ran.clone(), late.frames.clone());
+                        move || ran.set(Some(frames.get()))
+                    }),
+                );
+            }
+            late.run_loop();
+            assert_eq!(late.frames.get(), expected);
+            assert_eq!(late.host.watches_of(late.loop_fd()), 0);
+            for _ in 0..3 {
+                frames_when_it_ran.set(None);
+                late.run_loop();
+                late.host.run_task();
+                assert_eq!(frames_when_it_ran.get(), Some(expected));
+            }
+            late.host.run_task();
+            assert_eq!(late.host.watches_of(late.loop_fd()), 1);
+        }
+    }
+
+    #[test]
+    fn a_frame_that_is_on_time_changes_nothing_for_the_host() {
+        let late = LateFrames::new();
+        for _ in 0..5 {
+            late.next_frame.ping();
+            late.run_loop();
+        }
+        assert_eq!(late.frames.get(), 5);
+        assert!(late.host_turn().is_none());
+        assert_eq!(late.host.watches.borrow().len(), 1);
+        assert_eq!(late.host.minted.get(), 1);
+        assert!(late.host.tasks.borrow().is_empty());
+    }
+
+    #[test]
+    fn short_turns_never_step_back_however_often_they_are_due_again() {
+        let late = LateFrames::new();
+        late.takes.set(std::time::Duration::from_millis(1));
+        late.start();
+        for expected in 1..=200 {
+            late.run_loop();
+            assert_eq!(late.frames.get(), expected);
+        }
+        assert!(late.host_turn().is_none());
+        assert_eq!(late.host.minted.get(), 1);
+        assert!(late.host.tasks.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_turn_steps_back_from_the_hosts_share_on() {
+        for (takes, steps_back) in [
+            (HOST_SHARE - std::time::Duration::from_nanos(1), false),
+            (HOST_SHARE, true),
+        ] {
+            let late = LateFrames::new();
+            late.takes.set(takes);
+            late.start();
+            late.run_loop();
+            assert_eq!(late.is_paused(), steps_back, "{takes:?}");
+            assert_eq!(
+                late.host.watches_of(late.loop_fd()),
+                usize::from(!steps_back)
+            );
+        }
+    }
+
+    #[test]
+    fn a_timer_set_for_later_doesnt_count_as_due_again() {
+        let late = LateFrames::new();
+        late.platform
+            .loop_handle
+            .insert_source(
+                calloop::timer::Timer::from_duration(std::time::Duration::from_secs(3600)),
+                |_, _, _| calloop::timer::TimeoutAction::Drop,
+            )
+            .unwrap();
+        late.next_frame.ping();
+        late.run_loop();
+        assert_eq!(late.frames.get(), 1);
+        assert!(late.host_turn().is_none());
+        assert_eq!(late.host.watches_of(late.loop_fd()), 1);
+    }
+
+    #[test]
+    fn a_refused_limit_is_tried_again_after_the_next_late_turn() {
+        let late = LateFrames::new();
+        let failed = || {
+            let attached = late.platform.attached.as_ref().unwrap();
+            attached.host_turn_failed.get()
+        };
+        late.host.refusals.set(3);
+        late.start();
+        for expected in 1..=3 {
+            late.run_loop();
+            assert_eq!(late.frames.get(), expected);
+            assert_eq!(late.host.refusals.get(), 3 - expected);
+            assert_eq!(late.host.watches_of(late.loop_fd()), 1);
+            assert!(late.host_turn().is_none());
+            assert!(late.host.tasks.borrow().is_empty());
+            assert!(failed());
+        }
+        late.run_loop();
+        assert_eq!(late.frames.get(), 4);
+        assert!(late.is_paused());
+        assert!(!failed());
+        assert_eq!(late.host.watches_of(late.loop_fd()), 0);
+        late.host.run_task();
+        assert_eq!(late.host.watches_of(late.loop_fd()), 1);
+    }
+
+    #[test]
+    fn a_loop_that_steps_back_always_comes_back() {
+        const STEPS: [&str; 7] = [
+            "loop",
+            "task",
+            "limit",
+            "a refused watch",
+            "a frame that runs the loop again",
+            "a frame that runs a task",
+            "a frame that runs into the limit",
+        ];
+        const DEPTH: u32 = 5;
+        let late = Rc::new(LateFrames::new());
+        late.start();
+        late.run_loop();
+        assert!(late.is_paused());
+        for sequence in 0..STEPS.len().pow(DEPTH) {
+            late.start();
+            let mut taken = Vec::new();
+            for place in 0..DEPTH {
+                let step = sequence / STEPS.len().pow(place) % STEPS.len();
+                taken.push(STEPS[step]);
+                let after = taken.join(", ");
+                let frames = late.frames.get();
+                match step {
+                    0 => late.run_loop(),
+                    1 => late.host.run_task(),
+                    2 => late.run_limit(),
+                    3 => late.host.refusals.set(1),
+                    nested => {
+                        let inner = Rc::downgrade(&late);
+                        late.during_frame.replace(Some(Box::new(move || {
+                            let inner = inner.upgrade().unwrap();
+                            match nested {
+                                4 => inner.run_loop(),
+                                5 => inner.host.run_task(),
+                                _ => inner.run_limit(),
+                            }
+                        })));
+                        late.run_loop();
+                    }
+                }
+                assert!(late.frames.get() <= frames + 1, "{after}: a double turn");
+                late.assert_comes_back(&after);
+            }
+            late.during_frame.replace(None);
+            late.settle(&taken.join(", "));
+        }
+        assert!(late.host_turn().is_some());
+    }
+
+    #[test]
+    fn quitting_while_the_loop_steps_back_leaves_no_watch_and_no_turn() {
+        for end in ["task", "limit", "neither"] {
+            let late = LateFrames::new();
+            late.start();
+            late.run_loop();
+            assert!(late.is_paused());
+            late.host.stopped.set(true);
+            let frames = late.frames.get();
+            match end {
+                "task" => late.host.run_task(),
+                "limit" => late.run_limit(),
+                _ => {}
+            }
+            late.host.run_task();
+            assert_eq!(late.frames.get(), frames, "{end}");
+            let LateFrames { host, platform, .. } = late;
+            drop(platform);
+            assert!(host.watches.borrow().is_empty(), "{end}");
+            while !host.tasks.borrow().is_empty() {
+                host.run_task();
+            }
+        }
     }
 
     #[test]

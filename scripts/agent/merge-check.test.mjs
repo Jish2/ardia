@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { requirePackage } from "../lib/packages.cjs";
 import { PACKAGE_INPUTS, mergeCheck, parse, testEnvironment, testsToRun } from "./merge-check.mjs";
+import "../lib/scratch-git.mjs";
 
 const YAML = requirePackage("yaml");
 const RULE = 'execFileSync("git", ["ls-files"])';

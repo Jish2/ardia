@@ -39,6 +39,7 @@ static KEY_STARTED_NS: AtomicU64 = AtomicU64::new(0);
 static KEY_PERIOD: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LAST_ACTIVE_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_DONE: AtomicU64 = AtomicU64::new(0);
+static SLEPT_BEFORE_LAST_DONE_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_ACTION: AtomicU64 = AtomicU64::new(0);
 static LAST_INPUT_NS: AtomicU64 = AtomicU64::new(0);
 static INPUT_WAIT_NS: AtomicU64 = AtomicU64::new(0);
@@ -136,6 +137,7 @@ fn within_this_period(start_ns: u64, store: impl FnOnce()) {
 fn note_done(culprit: Culprit, start_ns: u64, end_ns: u64) {
     if on_main() {
         within_this_period(start_ns, || {
+            SLEPT_BEFORE_LAST_DONE_NS.store(slept_ns(), Relaxed);
             LAST_DONE.store(stamped(culprit, end_ns), Relaxed);
         });
     }
@@ -187,6 +189,7 @@ pub struct SpanGuard {
     start: Option<Instant>,
     period: u64,
     previous: u8,
+    slept_before_ns: u64,
 }
 
 #[cfg_attr(debug_assertions, track_caller)]
@@ -202,12 +205,13 @@ pub fn span(span: Span) -> SpanGuard {
             start: None,
             period: 0,
             previous: OFF_MAIN,
+            slept_before_ns: 0,
         };
     }
-    let previous = if on_main() {
-        CURRENT_SPAN.swap(span as u8, Relaxed)
+    let (previous, slept_before_ns) = if on_main() {
+        (CURRENT_SPAN.swap(span as u8, Relaxed), slept_ns())
     } else {
-        OFF_MAIN
+        (OFF_MAIN, 0)
     };
     let period = current_period();
     SpanGuard {
@@ -215,6 +219,7 @@ pub fn span(span: Span) -> SpanGuard {
         start: Some(clock_now()),
         period,
         previous,
+        slept_before_ns,
     }
 }
 
@@ -232,6 +237,7 @@ impl SpanGuard {
                     ns_at(start),
                     ns_at(end),
                     us,
+                    slept_since_ns(self.slept_before_ns),
                     self.span.name(),
                     Some(self.period),
                 );

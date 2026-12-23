@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: apt-install.sh <package>...
+usage="usage: apt-install.sh [--installed] <package>...
   Installs Ubuntu packages without their Recommends. With ARDIA_APT_CACHE (the linux-setup action's cache folder), it
   first puts back the package lists and .debs a run saved there, installs from them without touching the mirror, and
   runs apt-get update only when that isn't enough or the lists are older than ARDIA_APT_LISTS_MAX_DAYS (default 6), so
@@ -9,8 +9,29 @@ usage="usage: apt-install.sh <package>...
   folder for the cache to save. Single-install jobs can set ARDIA_APT_OFFLINE=1 to cache just the verified archives
   and resolve dependencies from them without loading mirror indexes. On disposable CI hosts, ARDIA_APT_EATMYDATA=1
   uses eatmydata when installed. ARDIA_APT_NO_DOCS defaults to ARDIA_APT_EATMYDATA and skips documentation
-  except copyright files when set to 1. Prints sizes and apt timings."
-[ "$#" -gt 0 ] || { echo "$usage" >&2; exit 2; }
+  except copyright files when set to 1. Prints sizes and apt timings.
+  --installed changes nothing: it exits 0 when dpkg has every package fully installed, and otherwise names the first one
+  that isn't and exits 1. A plain name means this machine's architecture, or a package made for all of them, whatever
+  other architectures it is installed for too; <package>:<architecture> asks about that architecture instead."
+installed() {
+  local native package arch copies
+  native=$(dpkg --print-architecture) || return 1
+  for package in "$@"; do
+    arch=$native
+    [[ "$package" != *:* ]] || arch=${package##*:}
+    copies=$(dpkg-query -W -f='${db:Status-Status} ${Architecture}\n' "${package%%:*}" 2>/dev/null) || copies=""
+    if ! grep -Fx -e "installed $arch" -e "installed all" >/dev/null <<<"$copies"; then
+      echo "${package%%:*} isn't installed for $arch" >&2
+      return 1
+    fi
+  done
+}
+if [ "${1:-}" = --installed ] && [ "$#" -gt 1 ]; then
+  shift
+  installed "$@"
+  exit
+fi
+[ "$#" -gt 0 ] && [ "$1" != --installed ] || { echo "$usage" >&2; exit 2; }
 cache="${ARDIA_APT_CACHE:-}"
 log="$(mktemp "${RUNNER_TEMP:-/tmp}/apt-install.XXXXXX")"
 prev_debs=""
@@ -140,17 +161,15 @@ seed_needed_archives() {
 
 offline_dpkg_install() {
   [ -z "${ARDIA_APT_CACHE_EXTRA:-}" ] || return 1
-  local started=$SECONDS status=0 package
+  local started=$SECONDS status=0
   if [ "${ARDIA_APT_REPLACE_OSS:-0}" = 1 ] && compgen -G "$cache/debs/libasound2t64_*.deb" >/dev/null &&
-      [ "$(dpkg-query -W -f='${db:Status-Status}' liboss4-salsa-asound2 2>/dev/null)" = installed ]; then
+      installed liboss4-salsa-asound2 2>/dev/null; then
     sudo dpkg --purge --force-depends liboss4-salsa-asound2 || return 1
   fi
   { "${package_command[@]}" dpkg "${dpkg_options[@]}" --auto-deconfigure --refuse-downgrade --skip-same-version -i "$cache/debs/"*.deb; } >"$log" 2>&1 || status=$?
   echo "  dpkg offline: $((SECONDS - started)) s (exit $status)"
   [ "$status" = 0 ] || return 1
-  for package in "$@"; do
-    [ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null)" = installed ] || return 1
-  done
+  installed "$@"
 }
 
 offline_install() {

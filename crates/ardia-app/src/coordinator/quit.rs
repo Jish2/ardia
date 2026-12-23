@@ -573,6 +573,7 @@ impl AppCoordinator {
 
     pub fn session_goes_on(&self) {
         *self.waited_for_session_end.lock() = std::time::Duration::ZERO;
+        saving::after_the_session_goes_on(self);
     }
 }
 

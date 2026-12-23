@@ -700,6 +700,7 @@ jobs:
           full_hash=$(tr ' ' '\n' <<<"$full_packages" | sort -u | sha256sum | cut -c1-16)
           {
             echo "packages=$packages"
+            echo "full_packages=$full_packages"
             echo "hash=$hash"
             echo "full_hash=$full_hash"
             echo "period=$(( $(date +%s) / (6 * 86400) ))"
@@ -707,7 +708,6 @@ jobs:
               echo "restore_keys="
             else
               echo "restore_keys<<EOF"
-              echo "apt-v1-ubuntu-24.04-x86_64-gpui-runtime-debs-${hash}-"
               echo "apt-v1-ubuntu-24.04-x86_64-gpui-runtime-debs-${full_hash}-"
               echo "EOF"
             fi
@@ -717,7 +717,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cache/ardia-apt
-          key: apt-v1-ubuntu-24.04-x86_64-gpui-runtime-debs-${{ steps.apt-meta.outputs.hash }}-${{ steps.apt-meta.outputs.period }}
+          key: apt-v1-ubuntu-24.04-x86_64-gpui-runtime-debs-${{ steps.apt-meta.outputs.full_hash }}-${{ steps.apt-meta.outputs.period }}
           restore-keys: ${{ steps.apt-meta.outputs.restore_keys }}
       - uses: ./.github/actions/tune-runner
         with:
@@ -725,10 +725,10 @@ jobs:
       - name: Start Linux runtime packages
         env:
           ARDIA_APT_EATMYDATA: "1"
-          PACKAGES: ${{ steps.apt-meta.outputs.packages }}
+          PACKAGES: ${{ matrix.shard == 1 && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.packages.outputs.cache-hit != 'true' && steps.apt-meta.outputs.full_packages || steps.apt-meta.outputs.packages }}
           ARDIA_APT_OFFLINE: "1"
           ARDIA_APT_CACHE_READ_ONLY: ${{ matrix.shard != 1 || github.event_name != 'push' || github.ref != 'refs/heads/main' || steps.packages.outputs.cache-hit == 'true' }}
-          ARDIA_APT_CACHE_EXTRA: ${{ (matrix.shard != 1 || github.event_name != 'push' || github.ref != 'refs/heads/main') && steps.apt-meta.outputs.hash != steps.apt-meta.outputs.full_hash && startsWith(steps.packages.outputs.cache-matched-key, format('apt-v1-ubuntu-24.04-x86_64-gpui-runtime-debs-{0}-', steps.apt-meta.outputs.full_hash)) && 'xvfb xauth mesa-vulkan-drivers' || '' }}
+          ARDIA_APT_CACHE_EXTRA: ${{ (matrix.shard != 1 || github.event_name != 'push' || github.ref != 'refs/heads/main' || steps.packages.outputs.cache-hit == 'true') && steps.apt-meta.outputs.hash != steps.apt-meta.outputs.full_hash && startsWith(steps.packages.outputs.cache-matched-key, format('apt-v1-ubuntu-24.04-x86_64-gpui-runtime-debs-{0}-', steps.apt-meta.outputs.full_hash)) && 'xvfb xauth mesa-vulkan-drivers' || '' }}
         run: |
           set -euo pipefail
           echo "LD_PRELOAD=" >> "$GITHUB_ENV"
@@ -776,7 +776,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cache/ardia-apt
-          key: apt-v1-ubuntu-24.04-x86_64-gpui-runtime-debs-${{ steps.apt-meta.outputs.hash }}-${{ steps.apt-meta.outputs.period }}
+          key: apt-v1-ubuntu-24.04-x86_64-gpui-runtime-debs-${{ steps.apt-meta.outputs.full_hash }}-${{ steps.apt-meta.outputs.period }}
       - name: Portable tests and harnesses
         env:
           GPUI_TESTS_DEADLINE: 900
@@ -1003,7 +1003,7 @@ jobs:
           GPUI_FFMPEG_STATUS: ${{ needs.plan.outputs.macos_attached == 'true' && format('{0}/ffmpeg-install.status', runner.temp) || '' }}
           GPUI_FFMPEG_LOG: ${{ needs.plan.outputs.macos_attached == 'true' && format('{0}/ffmpeg-install.log', runner.temp) || '' }}
           UNIFY_CRATES: >-
-            ${{ needs.plan.outputs.full != 'true' && (steps.env.outputs.main_lock_hit == 'true' ||
+            ${{ (needs.plan.outputs.full == 'true' || steps.env.outputs.main_lock_hit == 'true' ||
             (needs.plan.outputs.macos_all_tests != 'true' && contains(format(',{0},', env.GPUI_CRATES), ',ardia-app,')))
             && needs.plan.outputs.macos_unify_crates_csv || '' }}
           PRUNE_STALE: ${{ steps.env.outputs.save == 'true' && '--prune-stale-executables' || '' }}

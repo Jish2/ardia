@@ -6,13 +6,16 @@ import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { gitIn, lookAtLane, writeLane } from "../agent/ci-lane.mjs";
 import { REPO } from "../lib/repo.mjs";
+import { HOLD_MINUTES, holdCi, reviewHold } from "./nightly-hold.mjs";
 import { channelOf, feedFacts, versionSettings } from "./preflight.mjs";
 
 const USAGE = `usage: scripts/release/nightly.mjs [status] [<version>]    only reads: which step comes next, or what it waits for
        scripts/release/nightly.mjs [<version>] --go        does that one step, except publishing
        scripts/release/nightly.mjs <version> --publish     publishes the dry run whose speed gate passed, nothing else
   --issue <n>   the release issue, for the two steps that open a PR
+While a build it started runs, other agents' checks on CI wait (scripts/agent/ci-lane), for ${HOLD_MINUTES} minutes at most.
 It never merges, labels, reruns or cancels. Exits 0 when a step is ready or done, 75 while it waits, 1 when
 something is wrong, 64 for a wrong command.`;
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
@@ -142,7 +145,10 @@ async function survey(io, wanted, issue) {
         await io.sleep(5000);
         others = (await newestRuns()).filter(({ id }) => !before.some((run) => run.id === id));
         const started = others.find((run) => run.title === title && run.branch === "main" && run.sha === main);
-        if (started) return io.say(`Release run ${started.id} started`);
+        if (started) {
+          io.say(`Release run ${started.id} started`);
+          return holdCi(io, version, started.id);
+        }
       }
       if (others.length) throw new Stop(`it is uncertain whether this started a run: ${others.map(({ id, title: name }) => `${id} (${name})`).join(", ")} is new, but isn't the one asked for. Look at the Actions page before trying again`);
       throw new Stop(accepted ? "GitHub took it but lists no new run after 40 s: look at the Actions page before trying again, or two may run" : "GitHub refused it and no run started, often because of its burst limit: wait a minute and run this again");
@@ -356,15 +362,16 @@ async function survey(io, wanted, issue) {
   if (channelOf(version) !== "nightly") throw new Stop(`main is at ${version}, a stable that isn't published: follow .agents/skills/release/SKILL.md`);
   if (version !== current && version !== upcoming) throw new Stop(`${version} is neither main's version (${current}) nor the next nightly (${upcoming})`);
   if (version === upcoming && !published) throw new Stop(`main is at ${current}, which isn't published yet: finish that one first`);
+  let runs = [];
   if (version === upcoming) await prepare();
   else {
-    const runs = await releaseRuns();
+    runs = await releaseRuns();
     const publishing = runs.find((run) => run.title === `Publish macOS release ${version}`);
     if (publishing && live(publishing)) end("publish", "waiting", `run ${publishing.id} is publishing it`, watch(publishing));
     else if (publishing && publishing.conclusion !== "success") await failedRun("publish", publishing);
     else await (published ? aftercare() : cut(runs));
   }
-  return { version, upcoming, main, steps, beforePublish: version === upcoming || !published };
+  return { version, upcoming, main, steps, runs, beforePublish: version === upcoming || !published };
 }
 
 export async function nightly(argv, io) {
@@ -382,10 +389,11 @@ export async function nightly(argv, io) {
   if (values.publish && !wanted) return say(64, "publishing needs the version by name: scripts/release/nightly.mjs <version> --publish");
   if (wanted && channelOf(wanted) !== "nightly") return say(64, `${wanted} isn't a nightly (<next stable>-nightly.<n>): a stable follows .agents/skills/release/SKILL.md`);
   try {
-    const { version, upcoming, main, steps, beforePublish } = await survey(io, wanted, values.issue);
+    const { version, upcoming, main, steps, runs, beforePublish } = await survey(io, wanted, values.issue);
     const last = steps.at(-1);
     io.say(`Nightly ${version}, main at ${main.slice(0, 10)}`);
     for (const { name, state, detail } of steps) io.say(`  ${state.padEnd(8)} ${name.padEnd(15)} ${detail}`);
+    if (runs.length) reviewHold(io, version, runs, Boolean(values.go || values.publish));
     if (last.state === "done") return say(0, `${version} is published and checked. ${upcoming} needs the owner's word; then: ${SELF} ${upcoming} --go`);
     io.say(`  later    ${STEPS.slice(STEPS.indexOf(last.name) + 1).filter((name) => !steps.some((step) => step.name === name)).join(", ") || "nothing"}`);
     if (last.run) io.say(`${last.act ? "It will run" : "Run"}: ${last.run.join(" ")}`);
@@ -408,9 +416,16 @@ function exec(argv, { write = false, env } = {}) {
   return { status, stdout: stdout ?? "", stderr: error?.message ?? stderr ?? "" };
 }
 
+export function laneIn(cwd) {
+  const git = gitIn(cwd);
+  return { look: () => lookAtLane(git), write: (lane, seen) => writeLane(git, lane, seen) };
+}
+
 export const realIo = {
   exec,
   sleep,
+  now: Date.now,
+  lane: laneIn(ROOT),
   say: console.log,
   today: () => new Date().toLocaleDateString("en-CA"),
   exists: (path) => existsSync(join(ROOT, path)),

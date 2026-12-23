@@ -13,16 +13,6 @@ test("ten readers at once start one poller, and readers never call GitHub themse
     if (!existsSync(parentLog)) return new Set();
     return new Set(readFileSync(parentLog, "utf8").trim().split(/\s+/).map(Number).filter((pid) => Number.isSafeInteger(pid) && pid > 1));
   };
-  t.after(() => {
-    for (const pid of githubParents()) {
-      if (readerPids.has(pid)) continue;
-      try {
-        process.kill(pid);
-      } catch (error) {
-        if (error.code !== "ESRCH") throw error;
-      }
-    }
-  });
   const read = async () => {
     const result = execute(ciStatus, ["7"], {
       env: { ...env, AC_CI_POLL: "120", AC_CI_IDLE_EXIT: "120", FAKE_GH_PARENT_LOG: parentLog },

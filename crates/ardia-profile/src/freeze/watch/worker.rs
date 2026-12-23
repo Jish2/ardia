@@ -7,7 +7,7 @@ use super::{
     Armed, BACKEND, BUSY_SINCE_NS, CORE, SAMPLING, Sampler, TURNED_FOR_NS, WATCHDOG, Wait,
     WatchBackend, active_backend, disarm, fallback_rest, turn,
 };
-use crate::record::now_ns;
+use crate::record::turn_now_ns;
 
 pub(in crate::platform::freeze) trait Timer: WatchBackend {
     fn wait(&self) -> Option<bool>;
@@ -47,9 +47,9 @@ fn retry_after_failed_wait(wait: Duration) {
 
 fn watch(main: &mut impl Sampler, timer: Option<&impl Timer>) {
     while !crate::STOPPING.load(Ordering::Acquire) {
-        match turn(now_ns(), main) {
+        match turn(turn_now_ns(), main) {
             Wait::Until(at) => {
-                let delay = at.saturating_sub(now_ns());
+                let delay = at.saturating_sub(turn_now_ns());
                 if delay == 0 {
                     continue;
                 }

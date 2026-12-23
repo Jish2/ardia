@@ -336,3 +336,47 @@ fn a_cancelled_sign_out_gives_the_next_quit_its_whole_wait_back() {
     assert_eq!(*quit.app.waited_for_session_end.lock(), Duration::ZERO);
     quit.resume.send(()).unwrap();
 }
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let limit = Instant::now() + GIVE_UP;
+    while !done() {
+        assert!(Instant::now() < limit, "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_sign_out_takes_the_start_off_the_launch_guards_count_until_it_is_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let starts = dir.path().join("launch-starts.txt");
+    let (store, _) = BrowserStore::open(DataDir::new(dir.path()), LoadOptions::default()).unwrap();
+    let store = Arc::new(store);
+    let config = CoordinatorConfig {
+        data_dir: Some(dir.path().to_path_buf()),
+        ..CoordinatorConfig::default()
+    };
+    let app = AppCoordinator::new(
+        store.clone(),
+        Arc::new(MockBrowserEngine::started()),
+        config,
+    );
+    app.start();
+    app.pump();
+    assert!(store.flush(GIVE_UP));
+    std::fs::write(&starts, "2\n").unwrap();
+    app.save_before_the_session_ends();
+    wait_until("the start still counts", || !starts.exists());
+    app.session_goes_on();
+    let counted = || std::fs::read_to_string(&starts).ok();
+    wait_until("the count isn't back", || counted().is_some());
+    assert_eq!(counted().unwrap(), "2\n");
+
+    assert!(store.close_files_by(Instant::now() + GIVE_UP));
+    app.sign_out.asked();
+    super::tell_the_launch_guard(&app);
+    assert_eq!(
+        counted().unwrap(),
+        "2\n",
+        "a late worker wrote after the end"
+    );
+}

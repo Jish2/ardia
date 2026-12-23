@@ -60,9 +60,10 @@ exports live in `crates/ardia-app-host` (#5494), a cdylib over `ardia-app`, whic
   Windows engine as a `relaunch` event, which `deliver_relaunch` decodes
   to `EngineEvent::OpenUrls` when it carries links and to `EngineEvent::WindowRequested` when it carries none; the Linux
   engine sends the matching `openUrls` or `openWindow` bridge event itself. Before the coordinator opens the profile, `hosted_desktop::prepare_profile` refuses a data
-  folder another app holds and takes the first-start backup (`adopt::take_for_start`, which asks nothing on desktop
-  yet). A refusal becomes a nonzero start with its reason in `ArdiaAppStartFailureText`. When #5565 lands, its
-  GPUI-drawn refusal dialog (`adopt::take_for_start_in`) replaces that call, answered from the launch callback.
+  folder another app holds and takes the first-start backup. When that backup fails, the start returns OK with only
+  Ardia's own question open (`hosted_desktop/first_start.rs`): Continue Without Backup then runs the rest of the
+  start and passes on the links that arrived meanwhile, and Quit calls `app.quit`. An `ARDIA_BACKGROUND` instance, or
+  one whose question can't open, becomes a nonzero start with its reason in `ArdiaAppStartFailureText` instead.
 - **Windows come from the app.** The coordinator opens a GPUI window first, then `attachWindow`s its `HWND` or XID
   (`BrowserEngine::attach_app_window`), and that handle is the `windowHandle` of every later call. `create_window`
   makes only hidden page windows, never one a person sees (the content blocker's uBlock Origin page, offscreen pages,

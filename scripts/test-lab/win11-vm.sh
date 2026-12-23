@@ -235,6 +235,7 @@ prepare() {
 cmd="${1:-}"
 [ -n "$cmd" ] || { echo "$usage" >&2; exit 2; }
 shift
+case "$cmd" in prepare | create | selftest | run) lab_key_only "$key" ;; esac
 case "$cmd" in
   -h | --help) echo "$usage" ;;
   render) render "${1:-example-password}" "${2:-0}" ;;

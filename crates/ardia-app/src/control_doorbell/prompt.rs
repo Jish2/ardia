@@ -74,7 +74,7 @@ pub fn present(
         unasked => {
             let _counting = question.asked_under.enter();
             let result = if unasked.is_some() {
-                PromptResult::Replaced
+                PromptResult::Busy
             } else {
                 PromptResult::Unshown
             };

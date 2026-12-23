@@ -267,13 +267,7 @@ struct DuoPageCard: View {
       }
     }
     .animation(.easeOut(duration: 0.22), value: page.saveOffer)
-    .overlay(alignment: .bottom) {
-      if let offer = page.loginOffer {
-        PasswordFillPill(offer: offer, fill: { tab.fill($0) }, dismiss: { tab.dismissLoginOffer() })
-          .padding(.bottom, bottomInset + 10)
-          .transition(.opacity)
-      }
-    }
+    .modifier(LoginOfferPill(tab: tab, bottomPadding: bottomInset + 10))
     .modifier(PageRequestPresenter(page: page))
   }
 }

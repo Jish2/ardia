@@ -28,6 +28,8 @@ pub fn prompt_text(text: &str, limit: usize) -> String {
     }
 }
 
+pub(super) const SHOWN_NAME_LIMIT: usize = 64;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Question {
     pub ask: u64,
@@ -83,7 +85,7 @@ impl Question {
     pub fn message(&self) -> String {
         let who = format!(
             "“{}”: {}",
-            prompt_text(&self.name, 64),
+            prompt_text(&self.name, SHOWN_NAME_LIMIT),
             prompt_text(&self.signed_by, 120)
         );
         let path = prompt_text(&self.path, 300);
@@ -108,6 +110,7 @@ impl Question {
         match result {
             PromptResult::Unshown => Outcome::Unshown,
             PromptResult::Replaced => Outcome::Replaced,
+            PromptResult::Busy => Outcome::Busy,
             PromptResult::Chose(choice) => choice
                 .and_then(|i| self.choices().get(i))
                 .map_or(Unanswered::WindowClosed.paused(), |(_, outcome)| *outcome),
@@ -119,6 +122,7 @@ impl Question {
 pub enum PromptResult {
     Chose(Option<usize>),
     Replaced,
+    Busy,
     Unshown,
 }
 

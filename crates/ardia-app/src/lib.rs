@@ -221,6 +221,7 @@ pub mod settings_services;
 pub mod shared_folders;
 pub mod sharing_doc;
 pub use platform::app_shell as shell;
+mod next_start;
 mod quit_steps;
 pub mod shutdown_watchdog;
 pub mod sidebar_edge;

@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -81,6 +81,49 @@ function unpackedBytes(zip) {
   return Number(bytes);
 }
 
+export const isAddress = (text) => /^https:\/\/[^\s"\\]+$/.test(text);
+
+async function lineOf(reader) {
+  let text = "";
+  while (!text.includes("\n") && text.length < 65_536) {
+    const { value, done } = await reader.next();
+    if (done) break;
+    text += value;
+  }
+  return text.split("\n")[0];
+}
+
+async function* download(address) {
+  const curl = spawn("curl", ["--disable", "--silent", "--fail", "--proto", "=https", "--connect-timeout", "10", "--speed-limit", "10000", "--speed-time", "30", "--config", "-"], { stdio: ["pipe", "pipe", "ignore"] });
+  const ended = new Promise((resolve) => curl.once("error", () => resolve("missing")).once("close", resolve));
+  try {
+    curl.stdin.on("error", () => {}).end(`url = "${address}"\n`);
+    yield* curl.stdout;
+    const code = await ended;
+    if (code !== 0) throw new Error(`curl ended with ${code}`);
+  } finally {
+    curl.kill();
+  }
+}
+
+async function receive(zip, artifact, chunks) {
+  const hash = createHash("sha256");
+  const out = fs.openSync(zip, "w");
+  let received = 0;
+  try {
+    for await (const chunk of chunks) {
+      received += chunk.length;
+      if (received > artifact.bytes) throw new Error(`more than the ${artifact.bytes} bytes GitHub announced arrived`);
+      hash.update(chunk);
+      fs.writeFileSync(out, chunk);
+    }
+  } finally {
+    fs.closeSync(out);
+  }
+  const digest = `sha256:${hash.digest("hex")}`;
+  if (digest !== artifact.digest) throw new Error(`the download is damaged or cut off: ${received} of ${artifact.bytes} bytes, ${digest} instead of ${artifact.digest}`);
+}
+
 export async function store(root, artifact, input, { limits = LIMITS, free = (dir) => { const at = fs.statfsSync(dir); return Number(at.bavail) * Number(at.bsize); }, say = console.log, log = console.error, busy = inUse, now = Date.now } = {}) {
   const dir = path.join(root, folderName(artifact));
   const known = recordOf(root, dir);
@@ -99,26 +142,26 @@ export async function store(root, artifact, input, { limits = LIMITS, free = (di
     if (free(root) - need < limits.floorBytes) throw new Error(`only ${gib(free(root))} is free there, and ${gib(need)} more would go below ${gib(limits.floorBytes)}`);
   };
   room(2 * artifact.bytes);
+  const reader = input[Symbol.asyncIterator]();
   fs.mkdirSync(partial);
   try {
     writeRecord(partial, artifact);
-    say("SEND");
     const zip = path.join(partial, "download.zip");
-    const hash = createHash("sha256");
-    const out = fs.openSync(zip, "wx");
-    let received = 0;
-    try {
-      for await (const chunk of input) {
-        received += chunk.length;
-        if (received > artifact.bytes) throw new Error(`more than the ${artifact.bytes} bytes GitHub announced arrived`);
-        hash.update(chunk);
-        fs.writeFileSync(out, chunk);
+    say("ADDRESS");
+    const address = await lineOf(reader);
+    let stored = false;
+    if (isAddress(address)) {
+      try {
+        await receive(zip, artifact, download(address));
+        stored = true;
+      } catch (error) {
+        log(`fetch-ci: the direct download failed: ${error.message}`);
       }
-    } finally {
-      fs.closeSync(out);
     }
-    const digest = `sha256:${hash.digest("hex")}`;
-    if (digest !== artifact.digest) throw new Error(`the download is damaged or cut off: ${received} of ${artifact.bytes} bytes, ${digest} instead of ${artifact.digest}`);
+    if (!stored) {
+      say("SEND");
+      await receive(zip, artifact, { [Symbol.asyncIterator]: () => reader });
+    }
     room(unpackedBytes(zip), partial);
     const files = path.join(partial, "files");
     fs.mkdirSync(files);
@@ -130,6 +173,8 @@ export async function store(root, artifact, input, { limits = LIMITS, free = (di
   } catch (error) {
     if (fs.existsSync(partial)) fs.rmSync(partial, { recursive: true });
     throw error;
+  } finally {
+    await reader.return?.();
   }
   clean(root, { limits, busy, log, now: now() });
   say(`HAVE ${path.join(dir, "files")}`);

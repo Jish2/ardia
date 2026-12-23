@@ -436,6 +436,10 @@ impl Shell {
 pub const WINDOWS_APP_ID: &str = "Ardia.Browser";
 pub const WINDOWS_APP_NAME: &str = "Ardia";
 
+pub(crate) fn claim_identity(cx: &mut App) {
+    Shell::install_identity(cx);
+}
+
 pub fn install(
     cx: &mut App,
     coordinator: Arc<AppCoordinator>,

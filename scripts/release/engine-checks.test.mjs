@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import "../lib/scratch-git.mjs";
 
 const lib = join(dirname(fileURLToPath(import.meta.url)), "engine-checks.sh");
 const onMac = process.platform === "darwin";

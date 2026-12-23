@@ -8,7 +8,6 @@ import { describeOrphan, ignoredTestSources, isStandaloneTest, KNOWN_WAYS, repos
 
 const DORMANT_SHELL = "covers only the Windows WebUI shell, which no package starts (scripts/windows/windows.md); #5077 deletes both";
 const NOT_RUN = {
-  "apps/android/scripts/sign-release-apk.test.sh": "only a hand-started Android release runs it, #13675",
   "apps/browser/src/state/automation/devToolsBatch.test.mjs": "covers React Native code that nothing uses any more, #13675",
   "apps/site/scripts/web-vitals.test.mjs": "needs the site's packages, #13675",
   "engine/chromium/src/chrome/browser/ardia/tests/extension_summary.m": "a benchmark that extension_summary.sh runs by hand against a built engine framework",

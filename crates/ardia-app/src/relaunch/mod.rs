@@ -99,13 +99,7 @@ impl RelaunchTarget {
     }
 }
 
-pub(crate) fn if_chosen(app: &AppCoordinator) {
-    if let Some(start) = chosen(app) {
-        start();
-    }
-}
-
-pub(crate) fn chosen(app: &AppCoordinator) -> Option<Box<dyn FnOnce()>> {
+pub(crate) fn chosen(app: &AppCoordinator) -> Option<crate::next_start::Start> {
     let committed = app.quit_relaunches();
     if let Some(update) = take_update(committed) {
         return Some(Box::new(move || {
@@ -122,10 +116,8 @@ pub(crate) fn chosen(app: &AppCoordinator) -> Option<Box<dyn FnOnce()>> {
         log::warn!("no app to relaunch");
         return None;
     };
-    Some(Box::new(move || match target.start_at_quit() {
-        Ok(()) => ardia_telemetry::counts::count("app_relaunch_waiters_started"),
-        Err(problem) => {
-            ardia_telemetry::counts::count("app_relaunch_waiter_failures");
+    Some(Box::new(move || {
+        if let Err(problem) = target.start_at_quit() {
             log::warn!("couldn't start the relaunch: {problem}");
         }
     }))

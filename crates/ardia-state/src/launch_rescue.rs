@@ -11,9 +11,11 @@ use crate::persistence::session::{LoadOptions, LoadReport, SESSION, SessionFiles
 use crate::persistence::{DataDir, Limits, PersistError};
 use crate::store::{BrowserStore, load_state, now_ms};
 
+mod sign_out;
+pub use sign_out::SignOut;
+
 pub const RECOVERY_FOLDER: &str = "Recovery";
 pub const TRIED: &str = "launch-rescue.json";
-const UNFINISHED_STARTS: &str = "launch-starts.txt";
 const GUARD_HAS_SETTLED_AFTER: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,15 +157,24 @@ fn tried(dir: &DataDir) -> Option<Try> {
     }
 }
 
-fn reopen(dir: &DataDir, stamp: &str, found: &[SetAside]) -> Result<bool, PersistError> {
+fn reopen(
+    dir: &DataDir,
+    stamp: &str,
+    found: &[SetAside],
+    first_try: bool,
+    write_session: impl FnOnce(&str) -> Result<bool, PersistError>,
+) -> Result<bool, PersistError> {
     let Some(session) = set_aside_session(dir, stamp) else {
         return Ok(false);
     };
     let Try { stamp, known } = Try::of(stamp, found);
     let memory = json!({ "setAside": stamp, "known": known }).to_string();
     dir.write_atomic(TRIED, memory.as_bytes())?;
-    SessionFiles::new(dir.clone(), SESSION.to_owned())
-        .write_session(&String::from_utf8(session).unwrap_or_default(), now_ms())
+    let written = write_session(&String::from_utf8(session).unwrap_or_default());
+    if written.is_err() && first_try && !dir.exists(SESSION) {
+        let _ = forget_the_try(dir);
+    }
+    written
 }
 
 fn forget_the_try(dir: &DataDir) -> Result<(), PersistError> {
@@ -174,10 +185,10 @@ fn forget_the_try(dir: &DataDir) -> Result<(), PersistError> {
 }
 
 fn forget_if_settled(dir: &DataDir) -> Result<(), PersistError> {
-    match dir.read(UNFINISHED_STARTS, 16)? {
-        Some(count) if count.trim_ascii() == b"0" => forget_the_try(dir),
-        _ => Ok(()),
+    if sign_out::start_settled(dir)? {
+        forget_the_try(dir)?;
     }
+    Ok(())
 }
 
 fn forget_later(dir: DataDir, wait: Duration) -> io::Result<JoinHandle<()>> {
@@ -190,14 +201,25 @@ fn forget_later(dir: DataDir, wait: Duration) -> io::Result<JoinHandle<()>> {
 }
 
 fn prepare(dir: &DataDir, note: GuardNote) -> Result<bool, PersistError> {
+    prepare_with(dir, note, |session| {
+        SessionFiles::new(dir.clone(), SESSION.to_owned()).write_session(session, now_ms())
+    })
+}
+
+fn prepare_with(
+    dir: &DataDir,
+    note: GuardNote,
+    write_session: impl FnOnce(&str) -> Result<bool, PersistError>,
+) -> Result<bool, PersistError> {
     if note.settled_before {
         return forget_the_try(dir).map(|()| false);
     }
     let found = set_aside_sessions(dir);
-    match plan(note, tried(dir).as_ref(), &found, dir.exists(SESSION)) {
+    let before = tried(dir);
+    match plan(note, before.as_ref(), &found, dir.exists(SESSION)) {
         Plan::AsUsual => Ok(false),
         Plan::LeaveUnloaded => Ok(true),
-        Plan::Reopen(stamp) => reopen(dir, stamp, &found),
+        Plan::Reopen(stamp) => reopen(dir, stamp, &found, before.is_none(), write_session),
     }
 }
 

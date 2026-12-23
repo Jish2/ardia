@@ -8,6 +8,8 @@ import unittest
 
 
 SCRIPT = Path(__file__).with_name("apt-install.sh")
+DEV_PACKAGES = SCRIPT.parent.parent / "ci/gpui-linux-dev-packages.sh"
+DPKG = shutil.which("dpkg-query") and shutil.which("dpkg")
 
 
 class AptInstallTests(unittest.TestCase):
@@ -45,8 +47,11 @@ esac
         find.write_text(f'#!/bin/sh\nset -e\ncase "$1" in "{self.cache}/debs") head -c 200000 /dev/zero ;; esac\nexec {shutil.which("find")} "$@"\n')
         find.chmod(0o755)
         query = self.root / "dpkg-query"
-        query.write_text('#!/bin/sh\necho "${PACKAGE_STATUS:-installed}"\n')
+        query.write_text('#!/bin/sh\necho "${PACKAGE_STATUS:-installed} arm64"\n')
         query.chmod(0o755)
+        dpkg = self.root / "dpkg"
+        dpkg.write_text("#!/bin/sh\necho arm64\n")
+        dpkg.chmod(0o755)
 
     def install(self, *packages, status=0, **options):
         self.log.write_text("")
@@ -288,3 +293,67 @@ fi
         calls = self.install("tool", ARDIA_APT_REFRESH_CACHE="true")
         self.assertIn(" update ", calls)
         self.assertGreater(int((self.cache / "lists-fetched").read_text().strip()), int(stale_but_valid))
+
+
+@unittest.skipUnless(DPKG or os.environ.get("ARDIA_REQUIRE_HOST_TOOLS") == "1", "no dpkg on this host")
+class InstalledTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.native = subprocess.run(["dpkg", "--print-architecture"], check=True, capture_output=True, text=True).stdout.strip()
+        self.foreign = "arm64" if self.native == "amd64" else "amd64"
+        (self.root / "arch").write_text(f"{self.native}\n{self.foreign}\n")
+        sudo = self.root / "sudo"
+        sudo.write_text('#!/bin/sh\ncase " $* " in *" install "*) touch "$DEBS/tool.deb" ;; esac\n')
+        sudo.chmod(0o755)
+
+    def run_with(self, copies, script, *args):
+        (self.root / "status").write_text("".join(
+            f"Package: {name}\nStatus: {'deinstall' if state == 'config-files' else 'install'} ok {state}\n"
+            f"Maintainer: Test <test@example.com>\nArchitecture: {arch}\n"
+            f"{'' if arch == 'all' else 'Multi-Arch: same' + chr(10)}Version: 1\nDescription: test\n\n"
+            for name, arch, state in copies))
+        env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", DPKG_ADMINDIR=str(self.root),
+                   DEBS=str(self.root / "debs"), RUNNER_TEMP=str(self.root))
+        return subprocess.run(["bash", str(script), *args], env=env, capture_output=True, text=True)
+
+    def test_each_copy_of_a_package_counts_for_its_own_architecture(self):
+        native, foreign = self.native, self.foreign
+        for copies, asked, answer in (
+            ([(native, "installed")], "tool", 0),
+            ([("all", "installed")], "tool", 0),
+            ([(native, "installed"), (foreign, "installed")], "tool", 0),
+            ([(native, "installed"), (foreign, "half-installed")], "tool", 0),
+            ([(native, "installed"), (foreign, "config-files")], "tool", 0),
+            ([(foreign, "installed")], "tool", 1),
+            ([(native, "half-installed"), (foreign, "installed")], "tool", 1),
+            ([(native, "unpacked")], "tool", 1),
+            ([(native, "half-configured")], "tool", 1),
+            ([(native, "half-installed")], "tool", 1),
+            ([(native, "config-files")], "tool", 1),
+            ([], "tool", 1),
+            ([(native, "installed"), (foreign, "installed")], f"tool:{foreign}", 0),
+            ([(native, "installed")], f"tool:{foreign}", 1),
+            ([(native, "installed"), (foreign, "half-installed")], f"tool:{foreign}", 1),
+        ):
+            with self.subTest(copies=copies, asked=asked):
+                present = [("other", native, "installed"), *(("tool", *copy) for copy in copies)]
+                result = self.run_with(present, SCRIPT, "--installed", "other", asked)
+                self.assertEqual(result.returncode, answer, result.stdout + result.stderr)
+                self.assertEqual("tool isn't installed for" in result.stderr, answer == 1, result.stderr)
+
+    def test_dev_packages_accept_a_second_architecture_and_refuse_a_missing_or_half_installed_one(self):
+        source = DEV_PACKAGES.read_text()
+        names = source[source.index("libraries=(") + len("libraries=("):].split(")", 1)[0].split()
+        self.assertIn("libasound2t64", names)
+        both = [(name, self.native, "installed") for name in names] + [("libasound2t64", self.foreign, "installed")]
+        broken = [(name, arch, "half-installed" if name == "libasound2t64" and arch == self.native else state) for name, arch, state in both]
+        missing = [copy for copy in both if copy[:2] != ("libasound2t64", self.native)]
+        for copies, answer in ((both, 0), (broken, 1), (missing, 1)):
+            with self.subTest(answer=answer, copies=len(copies)):
+                shutil.rmtree(self.root / "debs", ignore_errors=True)
+                result = self.run_with(copies, DEV_PACKAGES, str(self.root / "debs"))
+                self.assertEqual(result.returncode, answer, result.stdout + result.stderr)
+                self.assertEqual((self.root / "debs/.packages").exists(), answer == 0)
+                self.assertEqual("libasound2t64 isn't installed" in result.stderr, answer == 1, result.stderr)

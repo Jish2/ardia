@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
-import { EXTENSION_SETTINGS, LOAD_EXTENSION_SWITCH, PROBE_NAME, siteControlsPoint, verifyExtensionPopup, FIELD_COLOR, PAGE_COLOR, X11_COMMAND_BAR_SHOTS, X11_MENU_SHOTS, verifyX11CommandBar, backtraceCommand, displayLaunch, isTransientStartupTimeout, menuBoxOverPage, pagePressAway, fieldPress, verifyX11Menu, captureBacktrace, checkLayout, crashedBeforeSocket, PAINT_MIN_PIXELS, paintVerdict, parseArgs, parseProcStat, quitOnceReady, resolveAppLayout, RPM_REPOSITORY_FILES, runSmoke, sampleScreenWithX11, statusReady, tabLoaded, tryConnectUnix, unpackPackage, waitForPaint, watchProcessFamily, xDisplayOf, COMPOSITED_START, launchCommand } from "./smoke-gpui.mjs";
+import { EXTENSION_SETTINGS, LOAD_EXTENSION_SWITCH, PROBE_NAME, siteControlsPoint, verifyExtensionPopup, FIELD_COLOR, PAGE_COLOR, X11_COMMAND_BAR_SHOTS, X11_MENU_SHOTS, verifyX11CommandBar, backtraceCommand, displayLaunch, isTransientStartupTimeout, menuBoxOverPage, pagePressAway, fieldPress, verifyX11Menu, captureBacktrace, checkLayout, crashedBeforeSocket, FIRST_PAGE_WAIT_LOG, firstPageHoldVerdict, PAINT_MIN_PIXELS, paintVerdict, parseArgs, parseProcStat, quitOnceReady, resolveAppLayout, RPM_REPOSITORY_FILES, runSmoke, sampleScreenWithX11, statusReady, tabLoaded, tryConnectUnix, unpackPackage, waitForPaint, watchProcessFamily, xDisplayOf, COMPOSITED_START, launchCommand } from "./smoke-gpui.mjs";
 import { test } from "node:test";
 import { EXTENSION_UI, extensionDraw, extensionPress, paintedScreen, blankScreen, makeTempDir, killRecorded, fakeApp, alive, OUTPUT, PAGE_RECT, FIELD_RECT } from "./smoke-gpui-fixtures.mjs";
 import { writeSeededBlocker } from "../ubo/fixture.mjs";
@@ -285,6 +285,21 @@ test("the debugger runs a launcher script through bash and wraps in xvfb-run whe
   assert.equal(crashedBeforeSocket({ code: 132, signal: null }), true);
   assert.equal(crashedBeforeSocket({ code: null, signal: "SIGILL" }), true);
   assert.equal(crashedBeforeSocket({ code: 1, signal: null }), false);
+});
+
+test("the smoke reports how long the first page waited for uBlock Origin", () => {
+  const says = (line) => firstPageHoldVerdict(`started\n[4511:4511:1222/180914.217055:ERROR:ardia/desktop/ac_desktop_ruleset_hold.cc:163] Ardia: ${line}\nquit`);
+  const id = "blockjmkbacgjkknlgpkjjiijinjdanf";
+  assert.equal(says(`held 1 navigations for ${id}, the first 812 ms (ready 1620 ms after the hold began)`), "PASS  first page: it waited 812 ms for uBlock Origin, which was ready 1620 ms after the hold began");
+  assert.equal(says(`${id} ready 1752 ms after the navigation hold began; no navigation waited`), "PASS  first page: uBlock Origin was ready after 1752 ms, before any page had to wait");
+  assert.equal(says(`navigation hold for ${id} ended before it was ready (uBlock Origin wasn't ready in time) after 10022 ms; 1 held navigations go ahead without its blocking`), "NOTE  first page: it stopped waiting for uBlock Origin after 10022 ms, before uBlock Origin was ready");
+  assert.equal(firstPageHoldVerdict("started\nquit"), "NOTE  first page: the log doesn't say whether it waited for uBlock Origin");
+});
+
+test("only a launch that reports the first page's wait turns its log on", () => {
+  const args = (options) => displayLaunch({ xvfb: false, ...options }, "/opt/ardia/bin/ardia", {}).args;
+  assert.deepEqual(args({ logsFirstPageWait: true }).slice(-2), FIRST_PAGE_WAIT_LOG);
+  assert.ok(!args({}).some((arg) => FIRST_PAGE_WAIT_LOG.includes(arg)));
 });
 
 test("an extracted .deb or .rpm root resolves to usr/lib/ardia and its ardia-launch", (t) => {

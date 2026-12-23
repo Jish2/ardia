@@ -100,13 +100,7 @@ public struct PeekStage: View {
           .transition(.opacity.combined(with: .offset(y: -18)))
         }
       }
-      .overlay(alignment: .bottom) {
-        if let offer = page.loginOffer {
-          PasswordFillPill(offer: offer, fill: { peek.tab.fill($0) }, dismiss: { peek.tab.dismissLoginOffer() })
-            .padding(.bottom, Spacing.small)
-            .transition(.opacity)
-        }
-      }
+      .modifier(LoginOfferPill(tab: peek.tab, bottomPadding: Spacing.small))
       .animation(Motion.layout.animation(reduceMotion: reduceMotion), value: page.saveOffer)
     }
   }

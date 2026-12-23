@@ -27,7 +27,7 @@ def parse(text):
         return None
 disk = shutil.disk_usage(os.path.expanduser("~"))
 rosetta = subprocess.run(["arch", "-x86_64", "/usr/bin/true"], capture_output=True).returncode == 0
-tools = {name: shutil.which(name) is not None for name in ["ffmpeg", "jq", "node", "python3", "gh", "git", "tart", "sshpass", "qemu-system-aarch64", "swtpm", "shellcheck"]}
+tools = {name: shutil.which(name) is not None for name in ["ffmpeg", "jq", "node", "python3", "gh", "git", "tart", "qemu-system-aarch64", "swtpm", "shellcheck"]}
 print(json.dumps({
     "host": platform.node().split(".")[0],
     "arch": platform.machine(),

@@ -8,7 +8,7 @@ UBO_VERSION="1.77.4-5"
 UBO_ASSET_ID="850907705"
 UBO_SHA256="68c7014112b227071e2c754e3fe840d6f6c224b487584227abd6e2a4aba749da"
 UBO_KEY="MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyqQYDhKkM6NlQjOgb11DpHQHsqvK4IMPDIDhvmR47JDGOrf/UyI6+wmx9MfMuqzUBFigip+57UUr+mWoWtI4eNga1zKb8wEphTDmm0Oo0NHInSlN5t8FmUEPjJ0WVf+CiwA3ucf32OAe+1akOLtMAgHqe4jax7k/b69miKDz3gvi7lEPmP+H4XDoQ3dOSgEHyjyP4Nf7QgPPrvK2zkB+8q17T0w2bTApETDDkr45K563pxBqb7i9JmYPP+sXQEB8qDevA5BlPAYBAINFZPOO+SOPpMUguOSA/eb1mjNcfLMGwJs1Zn5ejxqT3RgceqjrN86AgpQvCVeqFtcal/LZFwIDAQAB"
-UBO_PATCH="51"
+UBO_PATCH="52"
 ubo="$vendor/ubo"
 stamp="$UBO_VERSION-$UBO_PATCH"
 py="$(command -v python3 || command -v python)"
@@ -1266,6 +1266,92 @@ patch("js/s14e-serializer.js",
       r"""const FAILMARK = Number.MAX_SAFE_INTEGER;
 const SLICED_STRING_MIN_LENGTH = 13;
 """)
+patch("js/storage.js",
+      "    let loadingPromise;\n"
+      "    let t0 = 0;\n",
+      "    let chosenListKeys = [];\n"
+      "    let missingListKeys = [];\n"
+      "    let loadingPromise;\n"
+      "    let t0 = 0;\n")
+patch("js/storage.js",
+      "        µb.selfieManager.destroy();\n"
+      "        µb.compiledFormatChanged = false;\n",
+      "        µb.ardiaBuiltFrom = { chosen: chosenListKeys, missing: missingListKeys };\n"
+      "        µb.selfieManager.destroy();\n"
+      "        µb.compiledFormatChanged = false;\n")
+patch("js/storage.js",
+      "        µb.availableFilterLists = lists;\n"
+      "\n"
+      "        if ( vAPI.Net.canSuspend()",
+      "        µb.availableFilterLists = lists;\n"
+      "        chosenListKeys = µb.selectedFilterLists.slice();\n"
+      "        missingListKeys = [];\n"
+      "\n"
+      "        if ( vAPI.Net.canSuspend()")
+patch("js/storage.js",
+      "                µb.getCompiledFilterList(assetKey).then(details => {\n"
+      "                    applyCompiledFilters(details.assetKey, details.content);\n"
+      "                })\n",
+      "                µb.getCompiledFilterList(assetKey).then(details => {\n"
+      "                    applyCompiledFilters(details.assetKey, details.content);\n"
+      "                    if ( details.error !== undefined ) { throw details.error; }\n"
+      "                }).catch(reason => {\n"
+      "                    missingListKeys.push(assetKey);\n"
+      "                    ubolog(reason);\n"
+      "                })\n")
+patch("js/storage.js",
+      "        ubolog('loadFilterLists() Start');\n",
+      "        ubolog('loadFilterLists() Start');\n"
+      "        µb.ardiaBuiltFrom = undefined;\n")
+patch("js/storage.js",
+      "        createTimer.off();\n"
+      "        if ( µb.inMemoryFilters.length !== 0 ) { return; }\n",
+      "        createTimer.off();\n"
+      "        if ( µb.ardiaBuiltFrom === undefined ) { return; }\n"
+      "        if ( µb.inMemoryFilters.length !== 0 ) { return; }\n")
+patch("js/storage.js",
+      "                availableFilterLists: µb.availableFilterLists,\n"
+      "            }),\n",
+      "                availableFilterLists: µb.availableFilterLists,\n"
+      "                builtFrom: µb.ardiaBuiltFrom,\n"
+      "            }),\n")
+patch("js/storage.js",
+      "        const selfie = await io.fromCache('selfie/staticArdia2Main');\n"
+      "        if ( selfie instanceof Object === false ) { return false; }\n"
+      "        if ( selfie.magic !== µb.systemSettings.selfieMagic ) { return false; }\n"
+      "        if ( selfie.availableFilterLists instanceof Object === false ) { return false; }\n"
+      "        if ( Object.keys(selfie.availableFilterLists).length === 0 ) { return false; }\n"
+      "        µb.availableFilterLists = selfie.availableFilterLists;\n"
+      "        return true;\n",
+      "        const selfie = await io.fromCache('selfie/staticArdia2Main');\n"
+      "        if ( selfie instanceof Object === false ) { return; }\n"
+      "        if ( selfie.magic !== µb.systemSettings.selfieMagic ) { return; }\n"
+      "        if ( selfie.availableFilterLists instanceof Object === false ) { return; }\n"
+      "        if ( Object.keys(selfie.availableFilterLists).length === 0 ) { return; }\n"
+      "        const { builtFrom } = selfie;\n"
+      "        if ( Array.isArray(builtFrom?.chosen) === false ) { return; }\n"
+      "        if ( builtFrom.chosen.toSorted().join('\\n') !== µb.selectedFilterLists.toSorted().join('\\n') ) { return; }\n"
+      "        µb.availableFilterLists = selfie.availableFilterLists;\n"
+      "        return builtFrom;\n")
+patch("js/storage.js",
+      "            if ( await loadMain() !== true ) { throw new Error('Filtering engine selfie main is not valid'); }\n",
+      "            const builtFrom = await loadMain();\n"
+      "            if ( builtFrom === undefined ) { throw new Error('Filtering engine selfie main is not valid'); }\n")
+patch("js/storage.js",
+      "            return r.every(v => v);\n"
+      "        }\n"
+      "        catch (reason) {\n"
+      "            ubolog(reason);\n"
+      "        }\n"
+      "        ubolog('Filtering engine selfie not available');\n",
+      "            if ( r.every(v => v) === false ) { return false; }\n"
+      "            µb.ardiaBuiltFrom = builtFrom;\n"
+      "            return true;\n"
+      "        }\n"
+      "        catch (reason) {\n"
+      "            ubolog(reason);\n"
+      "        }\n"
+      "        ubolog('Filtering engine selfie not available');\n")
 PY
   [ -d "$ubo/ext" ] && mv "$ubo/ext" "$ubo/ext.old"
   mv "$ubo/ext.new" "$ubo/ext"

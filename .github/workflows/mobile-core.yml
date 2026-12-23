@@ -702,6 +702,7 @@ jobs:
           (
             set -euo pipefail
             apps/android/scripts/release-plan.test.sh
+            apps/android/scripts/sign-release-apk.test.sh
             python3 -I apps/android/scripts/check-release-apk.test.py
             python3 -I scripts/phonon/phonon-notices.test.py
             node --test packages/phone/android/scripts/*.test.mjs
@@ -736,6 +737,7 @@ jobs:
         run: |
           set -euo pipefail
           apps/android/scripts/release-plan.test.sh
+          apps/android/scripts/sign-release-apk.test.sh
           python3 -I apps/android/scripts/check-release-apk.test.py
           python3 -I scripts/phonon/phonon-notices.test.py
           node --test packages/phone/android/scripts/*.test.mjs

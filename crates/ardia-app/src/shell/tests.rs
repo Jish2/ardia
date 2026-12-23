@@ -13,6 +13,16 @@ fn windows_claims_its_app_id_before_any_window_opens() {
             .starts_with("Shell::install_identity(cx);"),
         "the app id is the first thing install sets, before any window or icon"
     );
+    let asking = include_str!("../hosted_desktop/first_start.rs");
+    let (_, opens) = asking
+        .split_once(".run_embedded(move |cx| {")
+        .expect("the question before the first start");
+    assert!(
+        opens
+            .trim_start()
+            .starts_with("crate::shell::claim_identity(cx);"),
+        "the question opens a window before install, so it claims the app id itself"
+    );
     let windows = include_str!("windows.rs");
     let (_, identity) = windows
         .split_once("fn install_identity(")

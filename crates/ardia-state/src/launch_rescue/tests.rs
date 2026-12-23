@@ -1,9 +1,13 @@
+use super::sign_out::{KEPT_COUNT, Step, UNFINISHED_STARTS};
 use super::*;
 use crate::persistence::session::{DAILY_BACKUP, SessionSource};
 use crate::state::BrowserState;
 
 mod clock;
+mod failed_write;
 mod links;
+mod orders;
+mod sign_out;
 mod walk;
 
 const SAVED: &str = include_str!("../../tests/fixtures/session-v12.json");

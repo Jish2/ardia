@@ -408,6 +408,8 @@ class Browser(
         openSearch(origin)
     }
 
+    fun newTabLike(tab: Tab) = if (tab.isPrivate) newIncognitoTab() else newRegularTab()
+
     fun newIncognitoTab() {
         if (setIncognito(true)) newTab()
     }

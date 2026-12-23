@@ -1,0 +1,21 @@
+name: Android site download
+
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+jobs:
+  site-download:
+    if: startsWith(github.event.release.tag_name, 'android-v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Refresh the published downloads from main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh workflow run deploy.yml --ref main -f service=site

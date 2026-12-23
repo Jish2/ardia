@@ -5,8 +5,9 @@ set -euo pipefail
 usage="usage: linux-vm.sh <command> [args]   (runs on the Mac that hosts the Tart VM)
   up                 clone ARDIA_LAB_LINUX_IMAGE (default ghcr.io/cirruslabs/ubuntu:latest) into the VM if missing, boot it
                      headless with the Rosetta share, pin the guest's ssh host key in ARDIA_LAB_ROOT/known_hosts/<vm> (read
-                     only through the Tart guest agent, never trusted off the network; a fresh clone gets a fresh pin), install the key ARDIA_LAB_VM_KEY, and
-                     turn off password logins
+                     only through the Tart guest agent, never trusted off the network; a fresh clone gets a fresh pin), add
+                     this Mac's lab key ARDIA_LAB_VM_KEY (default ~/.ssh/vm_ed25519, made if missing) through the same agent
+                     if the guest lacks it, and turn off password logins
   provision          run linux-guest-provision.sh in the guest (X11 + Wayland + amd64 GPUI runtime + Node)
   ssh-config         add a 'Host <alias>' block (default alias linux-vm, ARDIA_LAB_VM_ALIAS) to ~/.ssh/config that
                      reaches the VM through 'tart ip', so 'ssh linux-vm' works without passwords
@@ -24,7 +25,6 @@ vm_log="$lab_root/logs/$linux_vm.run.log"
 known_hosts="$lab_root/known_hosts/$linux_vm"
 host_opts=(-o "HostKeyAlias=$linux_vm" -o "UserKnownHostsFile=\"$known_hosts\"" -o StrictHostKeyChecking=yes)
 ssh_opts=(-i "$linux_vm_key" "${host_opts[@]}" -o LogLevel=ERROR -o ConnectTimeout=10 -o BatchMode=yes -o ServerAliveInterval=30)
-pass_opts=("${host_opts[@]}" -o LogLevel=ERROR -o ConnectTimeout=5 -o PreferredAuthentications=password -o PubkeyAuthentication=no)
 
 pin_host_key() {
   [ -s "$known_hosts" ] && return 0
@@ -69,20 +69,27 @@ key_works() { [ -s "$known_hosts" ] && ssh "${ssh_opts[@]}" "$linux_vm_user@$1" 
 guest() { local addr; addr="$(guest_ip)" && pin_host_key && echo "$addr"; }
 gssh() { local addr; addr="$(guest)" || exit 1; ssh "${ssh_opts[@]}" "$linux_vm_user@$addr" "$@"; }
 
+add_key='set -eu
+umask 077
+mkdir -p ~/.ssh
+keys=~/.ssh/authorized_keys
+touch "$keys"
+grep -v "^[[:space:]]*#" "$keys" | grep -F -- "$1" >/dev/null && exit 0
+[ -z "$(tail -c 1 "$keys")" ] || echo >>"$keys"
+printf "%s ardia-test-lab-vm\n" "$1" >>"$keys"'
+
 install_key() {
-  local addr="$1" attempt bootstrap=1
+  local addr="$1" attempt public="" said=""
   [ -f "$linux_vm_key" ] || ssh-keygen -q -t ed25519 -N "" -C ardia-test-lab-vm -f "$linux_vm_key"
-  command -v sshpass >/dev/null || bootstrap=0
   for attempt in 1 2 3 4 5 6 7 8 9 10; do
     key_works "$addr" && return 0
-    if [ "$bootstrap" = 1 ]; then
-      SSHPASS="${ARDIA_LAB_VM_PASSWORD:-admin}" sshpass -e ssh-copy-id -f -i "$linux_vm_key.pub" "${pass_opts[@]}" "$linux_vm_user@$addr" >/dev/null 2>&1 && key_works "$addr" && return 0
-    fi
+    [ -n "$public" ] || public="$({ cat "$linux_vm_key.pub" || ssh-keygen -y -P "" -f "$linux_vm_key"; } 2>/dev/null | cut -d" " -f1,2)" || public=""
+    [ -n "$public" ] || said="nothing, because this Mac can't read the public half of that key"
+    [ -z "$public" ] || said="$(perl -e 'alarm shift; exec @ARGV' 30 tart exec "$linux_vm" sudo -n -H -u "$linux_vm_user" bash -c "$add_key" add-key "$public" 2>&1)" && key_works "$addr" && return 0
     note "waiting for the guest's sshd (attempt $attempt)"
     sleep 3
   done
-  [ "$bootstrap" = 1 ] || die "$linux_vm never took $linux_vm_key; a guest without it needs sshpass to bootstrap it (brew install hudochenkov/sshpass/sshpass)"
-  die "couldn't install $linux_vm_key.pub in $linux_vm"
+  die "$linux_vm doesn't accept $linux_vm_key${said:+; the guest agent said: $said}"
 }
 
 keys_only() {
@@ -106,6 +113,7 @@ case "$cmd" in
   -h | --help) echo "$usage" ;;
   up)
     need_tart
+    lab_key_only "$linux_vm_key"
     mkdir -p "$lab_root/logs"
     if ! exists; then
       note "cloning $image into $linux_vm"

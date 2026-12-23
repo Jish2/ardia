@@ -137,16 +137,50 @@ test("site builds pick each platform's latest published assets, skipping pending
   assert.equal(pin("stable").version, "0.2.9");
 });
 
+test("site builds link the newest published stable Android APK, never a draft, a nightly or a missing upload", (t) => {
+  const { cwd, run, site } = checkout(t);
+  writeFileSync(join(cwd, "gh"), '#!/bin/sh\n[ "$1 $2 $4" = "api --paginate --jq" ] || exit 1\nprintf "%s" "$RELEASES" | jq -c "$5"\n', { mode: 0o755 });
+  mkdirSync(join(cwd, "apps/site/src/content/release-notes"), { recursive: true });
+  const data = join(cwd, "apps/site/src/data/release.json");
+  const android = (version, { draft = false, state = "uploaded", name = `Ardia-${version}.apk` } = {}) =>
+    ({ tag_name: `android-v${version}`, draft, assets: [{ name, state }] });
+  const skipped = [
+    { ...android("1.3.0"), tag_name: "v1.3.0" },
+    android("1.2.0", { draft: true }),
+    android("1.1.3", { state: "starter" }),
+    android("1.1.2", { name: "Ardia-1.1.2.apk.sha256" }),
+    android("1.1.1-nightly.1"),
+  ];
+  for (const [current, releases, expected] of [
+    ["1.0.2", [...skipped, android("1.0.3"), android("1.0.2")], "1.0.3"],
+    ["1.0.9", [android("1.0.9"), android("1.0.10"), android("0.2.47")], "1.0.10"],
+    ["1.0.3", [android("1.0.2"), android("1.0.3")], "1.0.3"],
+    ["1.2.0", [...skipped, android("1.0.3")], "1.0.3"],
+    ["1.0.3", skipped, "1.0.3"],
+  ]) {
+    writeFileSync(data, JSON.stringify({ ...site(), android: current }));
+    const result = spawnSync(process.execPath, [script, "--published"], {
+      cwd, encoding: "utf8", env: { PATH: `${cwd}:${process.env.PATH}`, RELEASES: JSON.stringify(releases) },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, "");
+    assert.equal(site().android, expected);
+  }
+  assert.equal(site().version, "0.2.9");
+});
+
 test("GitHub errors warn during discovery but fail an explicit release update", (t) => {
   const { cwd, run, site } = checkout(t);
   const notes = join(cwd, "apps/site/src/content/release-notes");
   mkdirSync(notes, { recursive: true });
   writeFileSync(join(notes, "0.2.10.md"), "");
   writeFileSync(join(cwd, "gh"), '#!/bin/sh\necho "HTTP 503" >&2\nexit 1\n');
+  writeFileSync(join(cwd, "apps/site/src/data/release.json"), JSON.stringify({ ...site(), android: "1.0.2" }));
   const before = site();
   const discovery = run("--published");
   assert.equal(discovery.status, 0, discovery.stderr);
   assert.match(discovery.stderr, /warning.*v0\.2\.10.*HTTP 503/i);
+  assert.match(discovery.stderr, /warning.*Android 1\.0\.2.*HTTP 503/i);
   assert.deepEqual(site(), before);
   assert.equal(run("0.2.10").status, 1);
   assert.deepEqual(site(), before);
@@ -167,4 +201,14 @@ test("one site lock covers pin resolution through deployment on separate runners
   assert.doesNotMatch(JSON.stringify(build), /HEXCLAVE_SECRET_SERVER_KEY/);
   assert.equal(deploy.needs, "build");
   assert.ok(deploy.steps.some((step) => step.run === "infra/site/deploy.sh deploy"));
+});
+
+test("publishing an Android release, and no other, deploys only the site from main", () => {
+  const { on, jobs } = YAML.parse(readFileSync(new URL("../../.github/workflows/android-site.yml", import.meta.url), "utf8"));
+  assert.deepEqual(on, { release: { types: ["published"] } });
+  const [job, ...others] = Object.values(jobs);
+  assert.deepEqual(others, []);
+  assert.equal(job.if, "startsWith(github.event.release.tag_name, 'android-v')");
+  assert.deepEqual(job.permissions, { actions: "write" });
+  assert.deepEqual(job.steps.map((step) => step.run), ["gh workflow run deploy.yml --ref main -f service=site"]);
 });

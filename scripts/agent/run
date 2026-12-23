@@ -44,13 +44,17 @@
 #                    CI puts in $AGENT_DOWNLOADS/RUN_ID/NAME before the command starts; give it once per artifact. It
 #                    always goes to CI, and the command itself never gets a GitHub token.
 #   --timeout SECS   how long to wait for the CI or --host run (default 5400). Run this with run_in_background.
+# agent-check/<nonce> is public, so before anything is pushed there a run stops with 65 when a file named PRIVATE is
+# anywhere in the worktree (ignored or not) or in a folder above it up to the main checkout, or when a commit that isn't
+# on origin has a message line starting with "Private:". It names the file or commit, and no option skips this: use a
+# clean worktree, or --host. Otherwise it first lists the uncommitted files it is about to publish.
 # Before a CI run it waits while a release holds the machines (scripts/agent/ci-lane).
 # The wait reads this Mac's shared CI status cache (scripts/agent/ci-status), so it costs no GitHub calls of its own;
 # only when the cache can't answer does it ask GitHub, once, and then goes back to the cache after a pause that grows
 # from 60 s (AC_RUN_FIRST_POLL) to 5 minutes:
 # every agent shares one GitHub API budget of 5,000 calls an hour.
 # `--touched` is resolved here into the crate list, so CI tests the crates this branch changed. Exits with the
-# command's status; 75 when neither a slot, another Mac nor CI could take it.
+# command's status; 75 when neither a slot, another Mac nor CI could take it, 65 when private work kept it from CI.
 set -uo pipefail
 
 help() {
@@ -636,9 +640,47 @@ if ((try_macs == 1)); then
   fi
   ci_or_wait_here
 fi
-say "$blocked; sending it to CI"
-[[ ! -x "$here/ci-lane" ]] || "$here/ci-lane" wait || say "couldn't check whether a release holds CI; going on"
+files_marked_private() {
+  local folder=$top main
+  git ls-files -c -o -- ':(glob)**/PRIVATE' || return 1
+  main=$(git rev-parse --path-format=absolute --git-common-dir) || return 1
+  main=${main%/*}
+  while [[ "$folder" == "$main"/* ]]; do
+    folder=${folder%/*}
+    find "$folder" -maxdepth 1 -name PRIVATE ! -type d || return 1
+  done
+}
+commits_marked_private() {
+  git rev-list --abbrev-commit -i -E --grep='^[[:space:]]*Private:' "$commit" --not --remotes=origin
+}
+refuse_private_work() {
+  local files commits line
+  if ! files=$(files_marked_private) || ! commits=$(commits_marked_private); then
+    say "not sent to CI: couldn't check this worktree for private work, and CI runs from a public branch. Nothing was pushed"
+    exit 65
+  fi
+  [[ -z "$files$commits" ]] && return 0
+  say "not sent to CI: that pushes this worktree to a public branch, and it holds work marked as private. Nothing was pushed"
+  while IFS= read -r line; do [[ -z "$line" ]] || say "  file $line"; done <<<"$files"
+  while IFS= read -r line; do [[ -z "$line" ]] || say "  commit $line has a message line starting with \"Private:\""; done <<<"$commits"
+  say "run it from a clean worktree that holds only what may be public, or with --host on one of our Macs"
+  exit 65
+}
+list_what_goes_public() {
+  local files count commits
+  files=$(git diff-tree -r --name-status "$head" "$tree")
+  commits=$(git rev-list --count "$head" --not --remotes=origin)
+  [[ -z "$files" && "$commits" == 0 ]] && return 0
+  count=$(printf '%s' "$files" | grep -c '')
+  say "about to publish on $branch (uncommitted files: $count, commits that aren't on origin: $commits)"
+  [[ -z "$files" ]] || printf '%s\n' "$files" | sed -n '1,20s/^/run:   /p' >&2
+  ((count <= 20)) || say "  and $((count - 20)) more"
+}
+refuse_private_work
 branch="agent-check/$nonce"
+say "$blocked; sending it to CI"
+list_what_goes_public
+[[ ! -x "$here/ci-lane" ]] || "$here/ci-lane" wait || say "couldn't check whether a release holds CI; going on"
 push_snapshot() { git push -q --no-verify origin "$commit:refs/heads/$branch" 2>&1; }
 if ! push_error=$(push_snapshot) && ! push_error=$(push_snapshot); then
   say "couldn't push $branch to origin after two tries; CI can't take it. git said: ${push_error:-nothing}"
