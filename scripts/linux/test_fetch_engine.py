@@ -7,6 +7,8 @@ import tempfile
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / 'lib'))
+import scratch_git  # noqa: E402, F401
 OLD, MIDDLE, HEAD = (char * 40 for char in 'abc')
 SHA = 'd' * 64
 

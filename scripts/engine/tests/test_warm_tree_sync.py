@@ -10,6 +10,8 @@ import time
 import unittest
 
 REPO = pathlib.Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO / 'scripts/lib'))
+from scratch_git import SCRATCH_GIT_CONFIG  # noqa: E402
 
 OLD_LAYER = '''#!/usr/bin/env bash
 set -euo pipefail
@@ -61,7 +63,7 @@ STEADY_PATCH = '''--- a/steady.cc
 def clean_git_env(**extra):
     env = {name: value for name, value in os.environ.items()
            if not name.startswith(('AC_', 'CHROMIUM_SRC', 'GIT_'))}
-    env.update(extra)
+    env.update(GIT_CONFIG_GLOBAL=SCRATCH_GIT_CONFIG, **extra)
     return env
 
 
@@ -117,7 +119,7 @@ class WarmTreeSyncTest(unittest.TestCase):
         (tree / 'steady.cc').write_text('steady\n')
         (tree / 'chrome/browser').mkdir(parents=True)
         (tree / 'chrome/browser/BUILD.gn').write_text('chromium\n')
-        git = clean_git_env(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1', GIT_AUTHOR_NAME='t',
+        git = clean_git_env(GIT_CONFIG_NOSYSTEM='1', GIT_AUTHOR_NAME='t',
                             GIT_AUTHOR_EMAIL='t@e', GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@e',
                             GIT_CEILING_DIRECTORIES=str(self.root))
         for args in (('init', '-q'), ('add', '-A'), ('commit', '-q', '-m', 'chromium')):

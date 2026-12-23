@@ -2,6 +2,8 @@
 
 This statechart documents the user-visible window stacking, native-view Z-order, modal/menu focus precedence, and AppKit layout-pass deferral model verified by the property-based state machine suite in [`crates/ardia-app/tests/window_stack_props.rs`](../crates/ardia-app/tests/window_stack_props.rs).
 
+Little Ardia opens at the floating level while `littleArdiaStaysOnTop` is on, its default, which the statechart shows. Off, it opens at level 0 like a main window, and only the pin, or an extension's popup opening while another Ardia window floats, raises it. Such a popup keeps its level when the window it came from is unpinned or closes, until it is unpinned itself. This holds on the Mac, Windows and Linux with X11. Wayland has no way to keep a window on top, so there every window opens at the normal level and neither the setting nor the pin is offered.
+
 ## Statechart
 
 ```mermaid

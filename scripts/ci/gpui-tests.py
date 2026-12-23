@@ -134,7 +134,7 @@ MACOS_SCALE_PARTS = ("owner", "auto-hiding-sidebar", "tabs-on-top")
 WINDOWS_RACE_LAB_PREFIX = "race_lab::"
 WINDOWS_RACE_LAB_THREADS = 2
 MACOS_ENGINE_PROBES = "ardia-engine/integration/macos::"
-MACOS_PIP_BUILDS = ("macos::pip_auto_reopen::", "macos::pip_document_window::")
+MACOS_PIP_BUILDS = ("macos::pip_auto_reopen::", "macos::pip_document_window::", "macos::kept_panels::")
 MACOS_ISOLATED_TESTS = (
     MACOS_ENGINE_PROBES,
     "ardia-app/ardia_app/platform::messaging::tests::macos::launch_sync_writes_manifests_synchronously_before_returning_and_hits_warm_stamp",
@@ -142,9 +142,13 @@ MACOS_ISOLATED_TESTS = (
     "ardia-app/integration/dev_hot_tokens::",
     "ardia-app/integration/platform::dev_hot_tokens::",
     "ardia-app/integration/profile_move_decline::",
+    "gpui_apple/gpui_apple/metal_renderer::tests::a_hidden_window_keeps_exactly_its_current_chrome",
     "gpui_macos/gpui_macos/metal_prewarm::tests::first_",
     "gpui_macos/gpui_macos/window::layout_writes::",
 )
+MACOS_APPLE_SINGLETON_WEIGHTS = {
+    "metal_renderer::tests::a_hidden_window_keeps_exactly_its_current_chrome": 1200,
+}
 LIBTEST_CHUNK_TESTS = 4
 LIBTEST_MACOS_CHUNK_TESTS = 24
 MACOS_INTEGRATION_CHUNK_TESTS = 8
@@ -2385,6 +2389,8 @@ def macos_libtest_jobs(standard, packages, *, focused=False, selectors=None, can
     for job in jobs:
         if job.identity(job.names[0]).startswith(MACOS_ENGINE_PROBES):
             job.weight = 1200 if job.names[0].startswith(MACOS_PIP_BUILDS) else 55
+        elif job.package == "gpui_apple" and job.target == "gpui_apple" and len(job.names) == 1:
+            job.weight = MACOS_APPLE_SINGLETON_WEIGHTS.get(job.names[0], job.weight)
         elif job.package == "ardia-app":
             if job.target == "ardia_app" and len(job.names) == 1:
                 job.weight = MACOS_APP_SINGLETON_WEIGHTS.get(job.names[0], job.weight)

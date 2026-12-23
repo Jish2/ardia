@@ -17,7 +17,9 @@ import zipfile
 
 CI = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CI))
+sys.path.insert(0, str(CI.parents[1] / "lib"))
 
+from scratch_git import SCRATCH_GIT_CONFIG  # noqa: E402
 import snapshot_index  # noqa: E402
 import sync_tree  # noqa: E402
 
@@ -2092,7 +2094,7 @@ class MacPublisherCpuTest(Scratch):
 
 
 class EngineTagTest(Scratch):
-    GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@example.com",
+    GIT_ENV = {"GIT_CONFIG_GLOBAL": SCRATCH_GIT_CONFIG, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@example.com",
                "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@example.com"}
 
     def git(self, *args):

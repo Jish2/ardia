@@ -14,10 +14,14 @@ static SLEPT_BEFORE_TURN_NS: AtomicU64 = AtomicU64::new(u64::MAX);
 static TEST_SLEPT_NS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn slept_ns() -> u64 {
-    let slept = platform::slept_ns();
+    #[cfg(not(test))]
+    {
+        platform::slept_ns()
+    }
     #[cfg(test)]
-    let slept = slept + TEST_SLEPT_NS.load(Relaxed);
-    slept
+    {
+        TEST_SLEPT_NS.load(Relaxed)
+    }
 }
 
 pub(super) fn turn_began() {

@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ardia_engine::{MockBrowserEngine, NewBrowserKind};
+use ardia_state::settings::SettingsPatch;
 use ardia_state::shortcuts::Platform;
 use ardia_state::windows::WindowKind;
 use ardia_state::{Action, WindowId};
@@ -44,7 +45,7 @@ fn open_little(
         })
         .expect("Little Ardia opens");
     cx.update(|cx| {
-        crate::window_roles::mark_browser_window(handle, window, WindowKind::LittleArdia, cx)
+        crate::window_roles::mark_browser_window(app, handle, window, WindowKind::LittleArdia, cx)
     });
     settle(app, cx);
     handle
@@ -125,6 +126,21 @@ impl Desk {
             crate::window_roles::restack_utilities(&self.app, cx);
         });
         handle
+    }
+
+    fn open_another(&self, cx: &mut TestAppContext) -> AnyWindowHandle {
+        let window = self
+            .app
+            .dispatch_action(Action::OpenWindow {
+                kind: WindowKind::LittleArdia,
+                profile: None,
+                url: Some("https://next.example/".into()),
+                frame: None,
+            })
+            .expect("another Little Ardia window")
+            .window
+            .expect("its id");
+        open_little(&self.app, &window, cx)
     }
 
     fn engine_popup(&self, cx: &mut TestAppContext) -> WindowId {
@@ -241,5 +257,44 @@ fn an_extension_popup_from_little_ardia_opens_as_its_dialog_in_front_of_it(
     assert!(
         kept_on_top(popup_handle, cx),
         "the popup joins Little Ardia's kept-on-top layer instead of opening under it"
+    );
+}
+
+#[gpui::test]
+fn with_the_setting_off_only_an_extension_popup_joins_a_pinned_little_ardia(
+    cx: &mut TestAppContext,
+) {
+    let _scope = crate::control_scope::ControlScope::isolated();
+    let _threads = crate::test_fixtures::AppThreads::may_wake_windows(cx);
+    let desk = Desk::open(cx);
+    desk.app
+        .dispatch_action(Action::UpdateSettings {
+            patch: SettingsPatch::new().set("littleArdiaStaysOnTop", false),
+            from_sync: false,
+        })
+        .expect("the setting turns off");
+    assert!(
+        kept_on_top(desk.handle, cx),
+        "a Little Ardia that is already open keeps its level"
+    );
+    let popup = desk.engine_popup(cx);
+    let popup = open_little(&desk.app, &popup, cx);
+    assert!(
+        kept_on_top(popup, cx),
+        "an extension's popup never opens behind the pinned Little Ardia it came from"
+    );
+    let next = desk.open_another(cx);
+    assert!(
+        !kept_on_top(next, cx),
+        "a new Little Ardia opens as a normal window even while another is pinned"
+    );
+    cx.update(|cx| popup.update(cx, |_, window, _| window.remove_window()))
+        .expect("the popup closes");
+    assert_eq!(toggle(&desk, cx), Some(false));
+    let popup = desk.engine_popup(cx);
+    let popup = open_little(&desk.app, &popup, cx);
+    assert!(
+        !kept_on_top(popup, cx),
+        "with nothing pinned, an extension's popup is a normal window too"
     );
 }

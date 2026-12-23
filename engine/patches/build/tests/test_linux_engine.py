@@ -15,6 +15,9 @@ from unittest import mock
 
 REPO = pathlib.Path(__file__).resolve().parents[4]
 LINUX = REPO / 'scripts/linux'
+sys.path.insert(0, str(REPO / 'scripts/lib'))
+from scratch_git import SCRATCH_GIT_CONFIG  # noqa: E402
+
 MAC_FETCH = 'packages/ardiacore/scripts/fetch-engine.sh'
 DISPATCH = '''if [ "${1:-}" = --arch ]; then
   case "${2:-}" in
@@ -27,7 +30,7 @@ fi
 '''
 FIXTURE_FILES = ('engine/engine-key.sh', 'engine/engine-key.py', 'scripts/linux/fetch-engine.sh', 'scripts/linux/runtime_files.py', 'scripts/linux/publish-engine.sh',
                  'scripts/linux/publish_engine.py', 'scripts/linux/package.py', 'scripts/agent/locked', MAC_FETCH)
-GIT_ENV = {'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_AUTHOR_NAME': 'Test', 'GIT_AUTHOR_EMAIL': 'test@example.com',
+GIT_ENV = {'GIT_CONFIG_GLOBAL': SCRATCH_GIT_CONFIG, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_AUTHOR_NAME': 'Test', 'GIT_AUTHOR_EMAIL': 'test@example.com',
            'GIT_COMMITTER_NAME': 'Test', 'GIT_COMMITTER_EMAIL': 'test@example.com'}
 ELF = pathlib.Path(shutil.which('true') or '/usr/bin/true')
 

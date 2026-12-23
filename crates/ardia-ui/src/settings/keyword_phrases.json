@@ -85,6 +85,7 @@
   "tabs.openLinksInLittleArdia": ["little ardia", "little arc", "arc", "little window", "small window", "mini window", "external links", "links from other apps", "open links", "discord", "slack", "mail", "messages"],
   "tabs.littleArdiaOpensNewTabLinks": ["target blank", "new tab", "links", "inside", "little ardia", "load right there", "behind", "command click"],
   "tabs.littleArdiaShortcutFromAnyApp": ["global shortcut", "global hotkey", "hotkey", "shortcut", "any app", "other apps", "system wide", "option command n", "new little ardia window", "in front", "keeps the shortcut"],
+  "tabs.littleArdiaStaysOnTop": ["always on top", "float", "floating", "in front", "stays on top", "keep window on top", "behind", "little arc", "little ardia", "normal window", "focus"],
   "tabs.peekLinksToOtherSites": ["peek", "preview", "external links", "other sites", "pinned", "pinned tabs", "top apps", "favorites", "glance", "arc", "zen", "gmail", "target blank", "open a peek window when clicking on links to other sites"],
   "tabs.newTabLinksOpenIn": ["peek", "new tab", "target blank", "links", "preview", "open links", "open new-tab links in"],
   "tabs.switchToExistingTab": ["duplicate tabs", "duplicates", "dedupe", "reuse tab", "already open", "links from other apps", "same window", "all windows"],

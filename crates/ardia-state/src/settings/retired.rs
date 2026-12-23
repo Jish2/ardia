@@ -2,6 +2,17 @@ use serde_json::Value;
 
 use super::{Fields, SettingsMeta};
 
+pub const RETIRED_SETTING_KEYS: [&str; 8] = [
+    "hideBookmarksBarImport",
+    "keepTopAppsRunning",
+    "profileSwitcherIcons",
+    "batterySaver",
+    "cleanUpInactiveTabsAfterHours",
+    "chosen",
+    "inferred",
+    "compactCliPill",
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetiredValue {
     Bool(bool),

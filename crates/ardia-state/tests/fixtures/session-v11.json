@@ -765,6 +765,7 @@
   "launchActions": [],
   "littleArdiaOpensNewTabLinks": true,
   "littleArdiaShortcutFromAnyApp": false,
+  "littleArdiaStaysOnTop": true,
   "littleArdiaSize": [
    900,
    640

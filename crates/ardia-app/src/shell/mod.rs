@@ -379,7 +379,7 @@ impl Shell {
             }
         };
         crate::window_watch::opened(handle, crate::window_watch::category(kind), cx);
-        crate::window_roles::mark_browser_window(handle, &window, kind, cx);
+        crate::window_roles::mark_browser_window(&self.coordinator, handle, &window, kind, cx);
         self.coordinator
             .register_gpui_window(window.clone(), handle);
         self.observe_browser(&window, kind, handle, cx);

@@ -9,10 +9,12 @@ import unittest
 
 CI = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CI))
+sys.path.insert(0, str(CI.parents[1] / "lib"))
 
+from scratch_git import SCRATCH_GIT_CONFIG  # noqa: E402
 import superseded_tables  # noqa: E402
 
-GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@example.com",
+GIT_ENV = {"GIT_CONFIG_GLOBAL": SCRATCH_GIT_CONFIG, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@example.com",
            "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@example.com"}
 MAC, LINUX, WIN = "a1" * 20, "b2" * 20, "c3" * 20
 OLD_MAC, OLD_LINUX, OLD_WIN = "d4" * 20, "e5" * 20, "f6" * 20
@@ -175,7 +177,7 @@ class CommitTablesSupersedeTest(unittest.TestCase):
         write(self.state / "issues.json", json.dumps(issues))
 
     def env(self):
-        return dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", PATH=f"{self.tmp}/bin:{os.environ['PATH']}",
+        return dict(os.environ, GIT_CONFIG_GLOBAL=SCRATCH_GIT_CONFIG, GIT_CONFIG_NOSYSTEM="1", PATH=f"{self.tmp}/bin:{os.environ['PATH']}",
                     GITHUB_REPOSITORY="o/r", GH_TOKEN="fixture", GH_FIXTURE=str(self.state))
 
     def run_tables(self, rows=None, run="50-1"):

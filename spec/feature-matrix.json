@@ -754,6 +754,13 @@
       "iphone": "desktop-only:desktop-little-ardia",
       "android": "desktop-only:desktop-little-ardia"
     },
+    "littleArdiaStaysOnTop": {
+      "macos": "implemented",
+      "windows": "implemented",
+      "linux": "implemented",
+      "iphone": "desktop-only:desktop-little-ardia",
+      "android": "desktop-only:desktop-little-ardia"
+    },
     "liveFolderIcon": {
       "macos": "implemented",
       "windows": "implemented",

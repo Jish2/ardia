@@ -300,17 +300,6 @@ fn parse_value<T: DeserializeOwned>(value: &Value, valid: fn(&T) -> bool) -> Opt
     T::deserialize(value).ok().filter(valid)
 }
 
-pub const RETIRED_SETTING_KEYS: [&str; 8] = [
-    "hideBookmarksBarImport",
-    "keepTopAppsRunning",
-    "profileSwitcherIcons",
-    "batterySaver",
-    "cleanUpInactiveTabsAfterHours",
-    "chosen",
-    "inferred",
-    "compactCliPill",
-];
-
 macro_rules! settings {
     ($($field:ident : $key:literal => $ty:ty = $default:expr, $valid:expr, $synced:expr;)+) => {
         #[derive(Clone, Debug, PartialEq)]
@@ -524,6 +513,7 @@ settings! {
     open_links_in_apps: "openLinksInApps" => bool = true, any, true;
     little_ardia_opens_new_tab_links: "littleArdiaOpensNewTabLinks" => bool = true, any, true;
     little_ardia_shortcut_from_any_app: "littleArdiaShortcutFromAnyApp" => bool = false, any, false;
+    little_ardia_stays_on_top: "littleArdiaStaysOnTop" => bool = true, any, false;
     little_ardia_size: "littleArdiaSize" => [f64; 2] = [900.0, 640.0], little_size, false;
     engine_mode: "engineMode" => EngineMode = EngineMode::Automatic, any, false;
     page_engine: "pageEngine" => PageEngine = PageEngine::Chromium, any, false;
@@ -835,7 +825,9 @@ impl Settings {
 }
 
 mod retired;
-pub use retired::{RETIRED_DEFAULTS, RetiredDefault, RetiredValue, with_retired_defaults};
+pub use retired::{
+    RETIRED_DEFAULTS, RETIRED_SETTING_KEYS, RetiredDefault, RetiredValue, with_retired_defaults,
+};
 
 #[cfg(test)]
 mod tests {
@@ -852,7 +844,7 @@ mod tests {
         keys.dedup();
         assert_eq!(keys.len(), SETTINGS.len());
         assert_eq!(Settings::from_value(Some(&Value::Object(fields))), defaults);
-        assert_eq!(SETTINGS.len(), 165);
+        assert_eq!(SETTINGS.len(), 166);
         assert_eq!(SETTINGS.iter().filter(|s| !s.config_file).count(), 20);
     }
 

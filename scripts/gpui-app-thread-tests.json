@@ -30,7 +30,8 @@
     "crates/ardia-app/src/keep_on_top_tests.rs": [
       "an_extension_popup_from_little_ardia_opens_as_its_dialog_in_front_of_it",
       "little_ardia_opens_kept_on_top_and_keep_window_on_top_lets_other_windows_overlap_it",
-      "settings_rises_with_a_kept_on_top_little_ardia_and_settles_back_once_it_is_released"
+      "settings_rises_with_a_kept_on_top_little_ardia_and_settles_back_once_it_is_released",
+      "with_the_setting_off_only_an_extension_popup_joins_a_pinned_little_ardia"
     ],
     "crates/ardia-app/src/little_ardia_prompts_tests.rs": [
       "an_app_link_clicked_in_little_ardia_asks_there_and_cancel_and_open_answer_it",

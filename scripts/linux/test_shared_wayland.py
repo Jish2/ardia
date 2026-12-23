@@ -13,10 +13,12 @@ from unittest import mock
 sys.dont_write_bytecode = True
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent / 'lib'))
 import elf_fixture
 import package
 import publish_engine
 import runtime_files
+import scratch_git  # noqa: F401
 
 WAYLAND = runtime_files.SHARED_WAYLAND
 ABI = runtime_files.SHARED_WAYLAND_ABI

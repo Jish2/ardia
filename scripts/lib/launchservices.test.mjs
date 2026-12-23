@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { forgetApps, forgetAppsChecked, installedCopy } from "./launchservices.mjs";
+import { forgetApps, forgetAppsChecked, installedCopy, lsregisterTool } from "./launchservices.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, "../..");
 const helper = join(here, "launchservices.sh");
+
+const helperOf = (app) => join(app, "Contents/Frameworks/Helper.app");
 
 function fixture() {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "ac-launchservices-")));
@@ -18,7 +20,7 @@ function fixture() {
   const tool = join(dir, "lsregister");
   writeFileSync(log, "");
   writeFileSync(dump, "");
-  writeFileSync(tool, `#!/usr/bin/env bash\n[ "$1" = -dump ] && { cat ${JSON.stringify(dump)}; exit 0; }\nprintf '%s\\0' "$*" >> ${JSON.stringify(log)}\n[ "$1" = -f ] && [ -n "\${ARDIA_TEST_FAIL_REGISTER:-}" ] && exit 1\n[ "$1" = -u ] && [ -n "\${ARDIA_TEST_FAIL_UNREGISTER:-}" ] && exit 1\nexit 0\n`);
+  writeFileSync(tool, `#!/usr/bin/env bash\n[ "$1" = -dump ] && { cat ${JSON.stringify(dump)}; exit 0; }\nprintf '%s\\0' "$*" >> ${JSON.stringify(log)}\n[ "$1" = -f ] && [ -n "\${ARDIA_TEST_FAIL_REGISTER:-}" ] && exit 1\n[ "$1" = -u ] && [ -n "\${ARDIA_TEST_FAIL_UNREGISTER:-}" ] && exit 1\ncase "$1 $2" in "-u "*"\${ARDIA_TEST_UNLISTED:-/nothing}") echo "failed to scan $2: \${ARDIA_TEST_ANSWER:--10814}" >&2; exit 1 ;; esac\nexit 0\n`);
   chmodSync(tool, 0o755);
   const installed = join(dir, "Installed/Ardia.app");
   mkdirSync(join(installed, "Contents"), { recursive: true });
@@ -33,7 +35,7 @@ function fixture() {
   return { dir, dump, tool, installed, env, calls, run, app, record };
 }
 
-test("forget unregisters each scratch app bundle, never a nested helper or the installed app, then re-registers the installed app", () => {
+test("forget unregisters each scratch app bundle and its helpers, never anything of an installed app, then re-registers the installed app", () => {
   const f = fixture();
   const work = join(f.dir, "work");
   const fresh = f.app(join(work, "new/Ardia.app"));
@@ -41,7 +43,7 @@ test("forget unregisters each scratch app bundle, never a nested helper or the i
   const owned = f.app(join(f.dir, "home/Applications/Ardia Main.app"));
   const res = f.run(["forget", work, f.installed, owned]);
   assert.equal(res.status, 0, res.stderr);
-  assert.deepEqual(f.calls().sort(), [`-f ${f.installed}`, `-u ${fresh}`, `-u ${old}`].sort());
+  assert.deepEqual(f.calls().sort(), [`-f ${f.installed}`, ...[fresh, old].flatMap((app) => [`-u ${app}`, `-u ${helperOf(app)}`])].sort());
   assert.equal(f.calls().at(-1), `-f ${f.installed}`);
 });
 
@@ -49,7 +51,7 @@ test("forget takes an app path directly, skips missing paths and does nothing wi
   const f = fixture();
   const one = f.app(join(f.dir, "one/Ardia.app"));
   assert.equal(f.run(["forget", one, join(f.dir, "missing")]).status, 0);
-  assert.deepEqual(f.calls(), [`-u ${one}`, `-f ${f.installed}`]);
+  assert.deepEqual(f.calls(), [`-u ${helperOf(one)}`, `-u ${one}`, `-f ${f.installed}`]);
   const none = fixture();
   const res = none.run(["forget", one], { ARDIA_LSREGISTER: join(none.dir, "no-lsregister") });
   assert.equal(res.status, 0, res.stderr);
@@ -60,7 +62,7 @@ test("forget skips re-registering when no app is installed", () => {
   const f = fixture();
   const one = f.app(join(f.dir, "one/Ardia.app"));
   assert.equal(f.run(["forget", one], { ARDIA_INSTALLED_APP: join(f.dir, "nowhere/Ardia.app") }).status, 0);
-  assert.deepEqual(f.calls(), [`-u ${one}`]);
+  assert.deepEqual(f.calls(), [`-u ${helperOf(one)}`, `-u ${one}`]);
 });
 
 test("a sourcing script's EXIT trap forgets its scratch copies before deleting them", () => {
@@ -70,7 +72,7 @@ test("a sourcing script's EXIT trap forgets its scratch copies before deleting t
   const script = `. ${JSON.stringify(helper)}\nset -euo pipefail\nwork=${JSON.stringify(work)}\ntrap 'ardia_ls_forget "$work"; rm -rf "$work"' EXIT\nfalse\n`;
   const res = spawnSync("bash", ["-c", script], { encoding: "utf8", env: f.env });
   assert.equal(res.status, 1);
-  assert.deepEqual(f.calls(), [`-u ${copy}`, `-f ${f.installed}`]);
+  assert.deepEqual(f.calls(), [`-u ${helperOf(copy)}`, `-u ${copy}`, `-f ${f.installed}`]);
   assert.equal(existsSync(work), false);
 });
 
@@ -146,7 +148,7 @@ test("forget unregisters an app whose path holds a newline as one bundle", () =>
   const direct = f.app(join(f.dir, "nl-direct\n/Ardia.app"));
   const res = f.run(["forget", work, direct]);
   assert.equal(res.status, 0, res.stderr);
-  assert.deepEqual(f.calls(), [`-u ${odd}`, `-u ${direct}`, `-f ${f.installed}`]);
+  assert.deepEqual(f.calls(), [`-u ${helperOf(odd)}`, `-u ${odd}`, `-u ${helperOf(direct)}`, `-u ${direct}`, `-f ${f.installed}`]);
 });
 
 test("reclaim and sweep report a failed re-registration while forget stays best-effort", () => {
@@ -182,7 +184,7 @@ test("forgetApps unregisters copies, protects installed apps and re-registers th
   const owned = f.app(join(f.dir, "home/Applications/Ardia Main.app"));
   const forgotten = forgetApps([copy, f.installed, owned, "/Applications/Other.app", ""], { tool: f.tool, installed: f.installed, home: join(f.dir, "home"), run: (tool, args) => calls.push(args.join(" ")) });
   assert.deepEqual(forgotten, [copy]);
-  assert.deepEqual(calls, [`-u ${copy}`, `-f ${f.installed}`]);
+  assert.deepEqual(calls, [`-u ${helperOf(copy)}`, `-u ${copy}`, `-f ${f.installed}`]);
   assert.deepEqual(forgetApps([copy], { tool: join(f.dir, "missing"), installed: f.installed, run: () => assert.fail("ran") }), []);
   assert.equal(installedCopy("/applications/Ardia.app", f.installed), true);
   assert.equal(installedCopy(copy, f.installed, join(f.dir, "home")), false);
@@ -217,7 +219,115 @@ test("forgetApps reads ARDIA_LSREGISTER and ARDIA_INSTALLED_APP when it runs, no
   const env = { ...process.env, ARDIA_LSREGISTER: join(f.dir, "missing-lsregister"), ARDIA_INSTALLED_APP: join(f.dir, "missing.app") };
   const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", env });
   assert.equal(res.status, 0, res.stderr);
-  assert.deepEqual(f.calls(), [`-u ${copy}`, `-f ${f.installed}`]);
+  assert.deepEqual(f.calls(), [`-u ${helperOf(copy)}`, `-u ${copy}`, `-f ${f.installed}`]);
+});
+
+const bothWays = (f, app, extraEnv = {}) => {
+  const js = `import { forgetAppsChecked } from ${JSON.stringify(join(here, "launchservices.mjs"))}; process.exitCode = forgetAppsChecked([${JSON.stringify(app)}]).ok ? 0 : 1;`;
+  const count = f.calls().length;
+  const shell = f.run(["forget", "--strict", app], extraEnv);
+  const between = f.calls().length;
+  const node = spawnSync(process.execPath, ["--input-type=module", "-e", js], { encoding: "utf8", env: { ...f.env, ...extraEnv } });
+  return [{ status: shell.status, calls: f.calls().slice(count, between), stderr: shell.stderr }, { status: node.status, calls: f.calls().slice(between), stderr: node.stderr }];
+};
+
+test("forgetting a copy reaches only the helpers inside its real path", () => {
+  const f = fixture();
+  const real = f.app(join(f.dir, "scratch/Ardia.app"));
+  const deep = join(real, "Contents/Frameworks/Engine.framework/Versions/1.2/Helpers/Helper (Alerts).app");
+  mkdirSync(deep, { recursive: true });
+  const outside = f.app(join(f.dir, "outside/Other.app"));
+  symlinkSync(outside, join(real, "Contents/Linked.app"));
+  symlinkSync(join(f.dir, "outside"), join(real, "Contents/Outside"));
+  symlinkSync(join(f.dir, "scratch"), join(f.dir, "through"));
+  symlinkSync(real, join(f.dir, "Link.app"));
+  const through = join(f.dir, "through/Ardia.app");
+  for (const { status, calls, stderr } of bothWays(f, through)) {
+    assert.equal(status, 0, stderr);
+    assert.deepEqual(calls.sort(), [`-u ${helperOf(real)}`, `-u ${deep}`, `-u ${through}`, `-f ${f.installed}`].sort());
+  }
+  for (const refused of ["", f.installed, join(f.dir, "Link.app"), `${join(f.dir, "Link.app")}/`, `${join(f.dir, "Link.app")}//`, "/Applications/Ardia.app", "/Applications/Ardia.app/"]) {
+    for (const { calls } of bothWays(f, refused)) assert.ok(!calls.some((call) => /Helper|Other/.test(call)), `${refused}: ${calls}`);
+  }
+});
+
+test("a folder that can't be read is a failure, and everything else is still forgotten", { skip: process.getuid?.() === 0 && "root reads every folder" }, (t) => {
+  const f = fixture();
+  const copy = f.app(join(f.dir, "scratch/Ardia.app"));
+  const locked = join(copy, "Contents/Locked");
+  mkdirSync(join(locked, "Hidden.app"), { recursive: true });
+  chmodSync(locked, 0);
+  t.after(() => chmodSync(locked, 0o755));
+  for (const { status, calls } of bothWays(f, copy)) {
+    assert.equal(status, 1);
+    assert.deepEqual(calls, [`-u ${helperOf(copy)}`, `-u ${copy}`, `-f ${f.installed}`]);
+  }
+});
+
+test("a folder that holds more than one run's scratch copies is refused before anything looks inside", () => {
+  const f = fixture();
+  const home = join(f.dir, "home");
+  f.app(join(home, "ardia-scratch/someone/Ardia.app"));
+  const bin = join(f.dir, "bin");
+  mkdirSync(bin);
+  const searched = join(f.dir, "searched");
+  writeFileSync(join(bin, "find"), `#!/bin/sh\necho "$*" >> ${JSON.stringify(searched)}\n`, { mode: 0o755 });
+  for (const shared of ["/", "//", `${home}/`, f.dir, join(f.dir, "Installed"), join(home, "ardia-scratch"), "/tmp", tmpdir()]) {
+    const [shell, node] = bothWays(f, shared, { PATH: `${bin}:${process.env.PATH}` });
+    assert.equal(shell.status, 1, shared);
+    assert.match(shell.stderr, /more than one scratch folder/);
+    assert.equal(existsSync(searched), false, shared);
+    assert.deepEqual([shell.calls, node.calls], [[`-f ${f.installed}`], [`-f ${f.installed}`]], shared);
+  }
+});
+
+test("a helper that was never listed is no failure, any other answer is", () => {
+  const f = fixture();
+  const copy = f.app(join(f.dir, "scratch/Ardia.app"));
+  for (const { status, calls } of bothWays(f, copy, { ARDIA_TEST_UNLISTED: "Helper.app" })) {
+    assert.equal(status, 0);
+    assert.ok(calls.includes(`-u ${copy}`));
+  }
+  for (const { status, calls } of bothWays(f, copy, { ARDIA_TEST_UNLISTED: "Helper.app", ARDIA_TEST_ANSWER: "-10822" })) {
+    assert.equal(status, 1);
+    assert.ok(calls.includes(`-u ${copy}`), "the copy itself still goes");
+  }
+});
+
+const REAL = process.env.ARDIA_TEST_REAL_LSREGISTER === "1";
+
+test("real macOS lists nothing of a forgotten copy and keeps every other entry", { skip: !REAL && "changes this Mac's real app list for a moment; set ARDIA_TEST_REAL_LSREGISTER=1 on a Mac" }, (t) => {
+  const tool = lsregisterTool();
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "ac-real-ls-")));
+  const bundle = (path, id) => {
+    mkdirSync(join(path, "Contents/MacOS"), { recursive: true });
+    writeFileSync(join(path, "Contents/MacOS/x"), "#!/bin/sh\n", { mode: 0o755 });
+    writeFileSync(join(path, "Contents/Info.plist"), `<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.ardia-test.${id}</string><key>CFBundleExecutable</key><string>x</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>`);
+    return path;
+  };
+  const withHelpers = (name) => {
+    const app = bundle(join(dir, name, "Test.app"), name);
+    return [app, bundle(join(app, "Contents/Frameworks/T.framework/Versions/1.2/Helpers/T Helper.app"), `${name}.helper`), bundle(join(app, "Contents/Frameworks/T.framework/Versions/1.2/Helpers/T Helper (Alerts).app"), `${name}.alerts`)];
+  };
+  const listed = () => spawnSync(tool, ["-dump"], { encoding: "utf8", maxBuffer: 1 << 30 }).stdout.split("\n").flatMap((line) => /^path: +(.*) \(0x[0-9a-f]+\)$/.exec(line)?.[1] ?? []);
+  const mine = () => listed().filter((path) => path.startsWith(`${dir}/`)).sort();
+  const [shellCopy, nodeCopy, installed] = ["shell", "node", "installed"].map(withHelpers);
+  const all = [...shellCopy, ...nodeCopy, ...installed];
+  t.after(() => {
+    for (const path of all) spawnSync(tool, ["-u", path], { stdio: "ignore" });
+    rmSync(dir, { recursive: true, force: true });
+  });
+  for (const path of all) assert.equal(spawnSync(tool, ["-f", path], { stdio: "ignore" }).status, 0);
+  assert.deepEqual(mine(), [...all].sort());
+  const others = () => listed().filter((path) => /ardia/i.test(path) && !path.startsWith(`${dir}/`)).sort();
+  const before = others();
+  const env = { ...process.env, ARDIA_INSTALLED_APP: installed[0] };
+  const shell = spawnSync("bash", [helper, "forget", "--strict", join(dir, "shell")], { encoding: "utf8", env });
+  assert.equal(shell.status, 0, shell.stderr);
+  assert.deepEqual(mine(), [...nodeCopy, ...installed].sort());
+  assert.equal(forgetAppsChecked([nodeCopy[0]], { installed: installed[0] }).ok, true);
+  assert.deepEqual(mine(), [...installed].sort());
+  assert.deepEqual(others(), before);
 });
 
 test("forget --strict exits non-zero when unregister or reclaim fails and forgetAppsChecked exposes failures", () => {
@@ -241,7 +351,7 @@ test("forget --strict exits non-zero when unregister or reclaim fails and forget
   });
   assert.equal(failedExit.ok, false);
   assert.equal(failedExit.forgotten.length, 0);
-  assert.equal(failedExit.failures.length, 2);
+  assert.deepEqual(failedExit.failures.map(({ path }) => path), [helperOf(copy), copy, f.installed]);
 
   const failedSignal = forgetAppsChecked([copy], {
     tool: f.tool,

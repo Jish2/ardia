@@ -1,5 +1,6 @@
 mod command_bar;
 mod link_options;
+mod little_ardia;
 
 use crate::host::ProfileFlagKind as Flag;
 use crate::host::UtilityWindowKind;
@@ -188,6 +189,7 @@ pub enum When {
     OfficialAi,
     GlobalShortcut,
     Haptics,
+    KeepOnTop,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -204,7 +206,7 @@ pub struct System {
     pub official_cli: bool,
     pub official_cli_installed: bool,
     pub official_ai: bool,
-    pub input: InputCapabilities,
+    pub desktop: DesktopCapabilities,
     pub top_tabs: Option<bool>,
 }
 
@@ -270,8 +272,9 @@ impl Row {
             When::OfficialCli => system.official_cli,
             When::NoOfficialCli => !system.official_cli_installed,
             When::OfficialAi => system.official_ai,
-            When::GlobalShortcut => system.input.global_shortcut,
-            When::Haptics => system.input.haptics,
+            When::GlobalShortcut => system.desktop.global_shortcut,
+            When::Haptics => system.desktop.haptics,
+            When::KeepOnTop => system.desktop.keep_on_top,
             When::Always
             | When::Sidebar
             | When::TopTabs
@@ -330,7 +333,8 @@ impl Row {
             | When::NoOfficialCli
             | When::OfficialAi
             | When::GlobalShortcut
-            | When::Haptics => true,
+            | When::Haptics
+            | When::KeepOnTop => true,
             When::Sidebar => !top,
             When::TopTabs => top,
             When::Glass => settings.interface_style == InterfaceStyle::Glass,
@@ -376,7 +380,7 @@ impl Row {
 
 use super::platform_rows::{ADDRESS_BAR_ACTION, AUTO_UPDATE_EXPLAINS, MAC_ONLY};
 pub use super::platform_rows::{
-    APP_ICON_PLACES, AUTO_UPDATE_TITLE, InputCapabilities, keys_for, shown_keys,
+    APP_ICON_PLACES, AUTO_UPDATE_TITLE, DesktopCapabilities, keys_for, shown_keys,
 };
 
 const fn row(
@@ -932,9 +936,7 @@ pub const ROWS: &[Row] = &[
     row("tabs.afterClosingTab", Tabs, "Switching tabs", "After closing a tab", Control::Custom(C::AfterClosing))
         .says("Go back to the previously active tab, or to the tab above or below (to the left or right across the top).")
         .keys("close tab closing closing tab closing a tab tab closing tab close after closing after close close behavior close behaviour cmd w next tab previous tab tab above tab to the left tab below tab to the right neighbour neighbor adjacent adjacent tab last used previously active focus select activate mru arc chrome firefox"),
-    row("tabs.openLinksInLittleArdia", Tabs, "Links", "Open links from other apps in Little Ardia", Control::Custom(C::LinksInLittleArdia))
-        .says("⌘O moves the page to Ardia. Closing the window discards it.")
-        .keys("little ardia little arc arc little window small window mini window external links links from other apps open links discord slack mail messages"),
+    little_ardia::OPEN_LINKS,
     row("tabs.appLinksFirst", Tabs, "Links", "Put external links first when they open as tabs", Toggle("appLinksFirst"))
         .says("They go to the top, just below your pinned tabs.")
         .keys("external links other apps default browser top first left position"),
@@ -942,13 +944,9 @@ pub const ROWS: &[Row] = &[
         .says("Links to a site you installed as an app open in that app.")
         .keys("installed app pwa web app open links target blank new tab external links site installed")
         .when(MAC_ONLY, ""),
-    row("tabs.littleArdiaOpensNewTabLinks", Tabs, "Links", "Keep new-tab links inside a Little Ardia window", Toggle("littleArdiaOpensNewTabLinks"))
-        .says("New-tab links load in place. ⌘-click still opens behind.")
-        .keys("target blank new tab links inside little ardia load right there behind command click"),
-    row("tabs.littleArdiaShortcutFromAnyApp", Tabs, "Links", "Shortcut opens Little Ardia from other apps", Toggle("littleArdiaShortcutFromAnyApp"))
-        .says("Its shortcut works while another app is in front.")
-        .keys("global shortcut global hotkey hotkey shortcut any app other apps system wide option command n new little ardia window in front")
-        .when(When::GlobalShortcut, ""),
+    little_ardia::OPENS_NEW_TAB_LINKS,
+    little_ardia::SHORTCUT_FROM_ANY_APP,
+    little_ardia::STAYS_ON_TOP,
     row("tabs.peekLinksToOtherSites", Tabs, "Links", "Links to other sites open in", Control::Custom(C::PeekOtherSites))
         .explains("From Top Apps and pinned tabs.")
         .keys("peek preview external links other sites pinned pinned tabs top apps favorites glance arc zen gmail target blank"),
@@ -1719,9 +1717,10 @@ mod tests {
             official_cli: true,
             official_cli_installed: false,
             official_ai: true,
-            input: InputCapabilities {
+            desktop: DesktopCapabilities {
                 global_shortcut: true,
                 haptics: true,
+                keep_on_top: true,
             },
             top_tabs: None,
         }
@@ -1872,6 +1871,23 @@ mod tests {
         assert!(!page_engine.shown_in(&chromium, &mac));
         assert!(page_engine.searchable_in(&chromium, &mac));
         assert!(!page_engine.searchable_in(&chromium, &other));
+    }
+
+    #[test]
+    fn little_ardia_stays_on_top_is_offered_only_where_windows_can_float() {
+        let settings = Settings::default();
+        let r = row("tabs.littleArdiaStaysOnTop");
+        for (keep_on_top, offered) in [(true, true), (false, false)] {
+            let system = System {
+                desktop: DesktopCapabilities {
+                    keep_on_top,
+                    ..DesktopCapabilities::default()
+                },
+                ..linux_system()
+            };
+            assert_eq!(r.shown_in(&settings, &system), offered);
+            assert_eq!(found_by_title(r, &settings, &system), offered);
+        }
     }
 
     #[test]

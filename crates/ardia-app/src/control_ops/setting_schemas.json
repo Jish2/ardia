@@ -1740,6 +1740,15 @@
   "synced": false
  },
  {
+  "key": "littleArdiaStaysOnTop",
+  "schema": {
+   "type": "boolean"
+  },
+  "default": true,
+  "writable": true,
+  "synced": false
+ },
+ {
   "key": "littleArdiaSize",
   "schema": {
    "type": "array",

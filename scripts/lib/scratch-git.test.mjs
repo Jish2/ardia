@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { SCRATCH_GIT_CONFIG } from "./scratch-git.mjs";
@@ -40,6 +40,13 @@ test("without the helper git does start it, so the check above can fail", (t) =>
 });
 
 const SETS_ANOTHER_CONFIG = /GIT_CONFIG_GLOBAL["']?\s*(?::|=(?!=))(?!\s*SCRATCH_GIT_CONFIG\b)/;
+const PYTHON_HELPER = /^(?:import scratch_git|from scratch_git import SCRATCH_GIT_CONFIG)\b/m;
+const NO_UPKEEP = {
+  "engine/patches/build/tests/test_linux_distro_packages.py": "runs no git",
+  "engine/patches/build/tests/test_platform_tooling.py": "its git calls start no maintenance",
+  "scripts/linux/test_install_test_scripts.py": "only looks for the word in a log",
+  "scripts/windows/engine/prebuilt_test.py": "commits with commit-tree, which starts no maintenance",
+};
 const OWN_CONFIG = {
   "apps/browser/src/conventions.test.mjs": "copies itself elsewhere and passes maintenance.auto=false to its git calls",
   "scripts/agent/git-upkeep.test.mjs": "tests git's maintenance itself, and passes maintenance.auto=false to its other git calls",
@@ -66,4 +73,26 @@ test("every test that writes to a git repository in a scratch folder uses the he
   assert.deepEqual(Object.keys(OWN_CONFIG).filter((file) => !unusual.includes(file)), [], "an exception that is no longer needed");
   const missing = unusual.filter((file) => !(file in OWN_CONFIG));
   assert.deepEqual(missing, [], `import scripts/lib/${HELPER}, or git's detached maintenance can still write while the test deletes its folder`);
+});
+
+function pythonWithoutTheHelper(text) {
+  const writes = /\b(?:mkdtemp|TemporaryDirectory)\b/.test(text) && /\bgit\b/.test(text) && WRITES_A_REPOSITORY.test(text);
+  return writes && (!PYTHON_HELPER.test(text) || SETS_ANOTHER_CONFIG.test(text));
+}
+
+test("the Python helper gives git the same settings, and removes its folder", { skip: spawnSync("python3", ["--version"]).status !== 0 && "needs python3" }, () => {
+  const show = "import os, sys; sys.path.insert(0, 'scripts/lib'); import scratch_git; assert os.environ['GIT_CONFIG_GLOBAL'] == scratch_git.SCRATCH_GIT_CONFIG; print(scratch_git.SCRATCH_GIT_CONFIG); print(open(scratch_git.SCRATCH_GIT_CONFIG).read(), end='')";
+  const [file, ...settings] = execFileSync("python3", ["-B", "-c", show], { cwd: repo, encoding: "utf8" }).split("\n");
+  assert.equal(settings.join("\n"), readFileSync(SCRATCH_GIT_CONFIG, "utf8"));
+  assert.ok(!existsSync(dirname(file)));
+});
+
+test("every Python test that writes to a git repository in a scratch folder uses the helper", () => {
+  const body = 'tempfile.mkdtemp()\nrun(["git", "commit"], env={"GIT_CONFIG_GLOBAL": os.devnull})\n';
+  assert.ok(pythonWithoutTheHelper(body));
+  assert.ok(pythonWithoutTheHelper(`import scratch_git\n${body}`));
+  assert.ok(!pythonWithoutTheHelper(`from scratch_git import SCRATCH_GIT_CONFIG\n${body.replace("os.devnull", "SCRATCH_GIT_CONFIG")}`));
+  const files = execFileSync("git", ["-C", repo, "ls-files", "-z", "*test*.py"], { encoding: "utf8", maxBuffer: 1 << 26 }).split("\0").filter((file) => file && existsSync(join(repo, file)));
+  const unusual = files.filter((file) => pythonWithoutTheHelper(readFileSync(join(repo, file), "utf8")));
+  assert.deepEqual(unusual, Object.keys(NO_UPKEEP), "import scripts/lib/scratch_git.py, or say here why git never starts its maintenance");
 });

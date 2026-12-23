@@ -377,6 +377,11 @@ fn a_new_window_takes_its_tabs_or_urls_and_its_first_snapshot_carries_the_reques
         app.store().snapshot().window(made.as_str()).unwrap().kind,
         WindowKind::LittleArdia
     );
+    assert!(app.take_opening_extension_popup(&made));
+    assert!(
+        !app.take_opening_extension_popup(&made),
+        "only its opening counts"
+    );
 
     let one = new_tab(&app, &first, "https://one.test/");
     let other = new_window(&app, "https://other.test/");

@@ -90,7 +90,7 @@ fn each_app_icon_style_gets_its_own_labelled_row(cx: &mut TestAppContext) {
     host.stage(|staged| staged.app_icons = both_styles());
     handle
         .update(cx, |view, _, cx| {
-            view.refresh_system();
+            view.refresh_system(cx);
             view.go_to(Pane::Appearance, cx)
         })
         .expect("settings window");

@@ -36,6 +36,11 @@ mod tests {
     }
 
     #[test]
+    fn a_clock_that_stops_during_sleep_leaves_nothing_to_take_off() {
+        assert_eq!(super::slept_ns(), 0);
+    }
+
+    #[test]
     fn instants_come_from_the_clock_that_stops_while_the_machine_sleeps() {
         let before = read();
         let text = format!("{:?}", Instant::now());

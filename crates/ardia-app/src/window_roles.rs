@@ -43,8 +43,8 @@ impl WindowLayer {
     }
 }
 
-pub fn browser_layer(kind: WindowKind) -> WindowLayer {
-    if kind == WindowKind::LittleArdia {
+pub fn browser_layer(kind: WindowKind, little_ardia_stays_on_top: bool) -> WindowLayer {
+    if kind == WindowKind::LittleArdia && little_ardia_stays_on_top {
         WindowLayer::AboveOtherApps
     } else {
         WindowLayer::Normal
@@ -104,13 +104,28 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
+fn little_ardia_opens_on_top(
+    coordinator: &AppCoordinator,
+    window: &WindowId,
+    cx: &mut gpui::App,
+) -> bool {
+    let extension_popup = coordinator.take_opening_extension_popup(window);
+    coordinator
+        .store()
+        .snapshot()
+        .settings
+        .little_ardia_stays_on_top
+        || (extension_popup && floating_browser_open(coordinator, cx))
+}
+
 pub fn mark_browser_window(
+    coordinator: &AppCoordinator,
     handle: gpui::AnyWindowHandle,
     window: &WindowId,
     kind: WindowKind,
     cx: &mut gpui::App,
 ) {
-    let layer = browser_layer(kind);
+    let layer = browser_layer(kind, little_ardia_opens_on_top(coordinator, window, cx));
     let kept = handle
         .update(cx, |_, native_window, _| {
             if let Some(native) = crate::window_frames::utility_native(native_window) {
@@ -245,13 +260,18 @@ mod tests {
 
     #[test]
     fn little_ardia_stays_above_other_apps_and_browser_windows_stay_normal() {
+        let floating = browser_layer(WindowKind::LittleArdia, true);
+        assert_eq!(floating, WindowLayer::AboveOtherApps);
+        assert_eq!(floating.level(), 3);
         assert_eq!(
-            browser_layer(WindowKind::LittleArdia),
-            WindowLayer::AboveOtherApps
+            browser_layer(WindowKind::LittleArdia, false),
+            WindowLayer::Normal
         );
-        assert_eq!(browser_layer(WindowKind::LittleArdia).level(), 3);
-        assert_eq!(browser_layer(WindowKind::Main), WindowLayer::Normal);
-        assert_eq!(browser_layer(WindowKind::Incognito), WindowLayer::Normal);
+        assert_eq!(browser_layer(WindowKind::Main, true), WindowLayer::Normal);
+        assert_eq!(
+            browser_layer(WindowKind::Incognito, true),
+            WindowLayer::Normal
+        );
         assert_eq!(WindowLayer::Normal.level(), 0);
     }
 

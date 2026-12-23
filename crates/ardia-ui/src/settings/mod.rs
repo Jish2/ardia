@@ -364,7 +364,7 @@ impl SettingsWindowView {
                     this.stop_recording(cx);
                     this.close_menus_left_open(window, cx);
                 } else {
-                    this.refresh_system();
+                    this.refresh_system(cx);
                 }
                 this.sync(Topics::ALL, window, cx)
             }),
@@ -492,7 +492,7 @@ impl SettingsWindowView {
             motion_clock::now(),
         );
         view.backdrop.apply(window, motion_clock::now());
-        view.refresh_system();
+        view.refresh_system(cx);
         sync_sheets::start(&mut view, cx);
         window.focus(&view.focus, cx);
         if let Some(destination) = requested {
@@ -958,7 +958,7 @@ impl SettingsWindowView {
         if sync_sheets::refresh(self, cx) && sync_sheets::close_menu(self, window, cx) {
             window.focus(&self.focus, cx);
         }
-        self.refresh_system();
+        self.refresh_system(cx);
         cx.notify();
     }
 
@@ -1018,7 +1018,7 @@ impl SettingsWindowView {
         );
     }
 
-    pub(crate) fn refresh_system(&mut self) {
+    pub(crate) fn refresh_system(&mut self, cx: &App) {
         self.login = self.host.open_at_login();
         let official = self.host.official_plugins();
         self.system = rows::System {
@@ -1048,9 +1048,10 @@ impl SettingsWindowView {
             official_ai: official
                 .as_deref()
                 .is_some_and(|plugins| extras::official_offered(plugins, "ai")),
-            input: rows::InputCapabilities {
+            desktop: rows::DesktopCapabilities {
                 global_shortcut: self.host.offers_global_shortcut(),
                 haptics: crate::primitives::haptics::available(),
+                keep_on_top: crate::window::offers_keep_on_top_button(cx),
             },
             top_tabs: Some(self.shows_top_tabs()),
         };
@@ -1867,12 +1868,12 @@ impl SettingsWindowView {
             }
             "settings:makeDefaultBrowser" => {
                 self.host.make_default_browser();
-                self.refresh_system();
+                self.refresh_system(cx);
                 cx.notify();
             }
             "settings:openAtLogin:true" | "settings:openAtLogin:false" => {
                 self.host.set_open_at_login(id.ends_with(":true"));
-                self.refresh_system();
+                self.refresh_system(cx);
                 cx.notify();
             }
             "settings:resetShortcuts" => self.confirm_shortcut_reset(window, cx),

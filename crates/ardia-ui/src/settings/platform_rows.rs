@@ -37,9 +37,10 @@ pub(super) const fn address_bar_action_for(platform: Platform) -> Options {
 pub(super) const ADDRESS_BAR_ACTION: Options = address_bar_action_for(Platform::current());
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct InputCapabilities {
+pub struct DesktopCapabilities {
     pub global_shortcut: bool,
     pub haptics: bool,
+    pub keep_on_top: bool,
 }
 
 pub fn keys_for(text: &str, platform: Platform) -> String {

@@ -71,6 +71,15 @@ fn lengths(hangs: &[Hang]) -> Vec<u64> {
 }
 
 #[test]
+fn only_a_made_up_sleep_counts_in_tests() {
+    let _machine = Machine::new(true);
+    slept_for_tests(HOUR_NS);
+    for _ in 0..1_000_000 {
+        assert_eq!(slept_ns(), HOUR_NS);
+    }
+}
+
+#[test]
 fn a_sleep_before_a_short_turn_returns_is_no_freeze() {
     on_every_machine(|machine| {
         let hangs = machine.turn(|machine| {

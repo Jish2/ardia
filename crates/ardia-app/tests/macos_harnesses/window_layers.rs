@@ -14,6 +14,7 @@ mod macos {
     use ardia_state::actions::Action;
     use ardia_state::ids::IdGen;
     use ardia_state::persistence::session::{LoadOptions, SessionData};
+    use ardia_state::settings::SettingsPatch;
     use ardia_state::windows::WindowKind;
     use ardia_state::{BrowserState, BrowserStore, WindowId};
     use ardia_ui::host::UtilityWindowKind;
@@ -259,6 +260,15 @@ mod macos {
                 .is_ok()
         }
 
+        fn set_little_ardia_stays_on_top(&self, on: bool) -> bool {
+            self.coordinator
+                .dispatch_action(Action::UpdateSettings {
+                    patch: SettingsPatch::new().set("littleArdiaStaysOnTop", on),
+                    from_sync: false,
+                })
+                .is_ok()
+        }
+
         fn open_intro_stand_in(&self) -> Option<Retained<AnyObject>> {
             let before = app_windows();
             let handle = self.application.update(|cx| {
@@ -427,7 +437,25 @@ mod macos {
                 );
             }
         }
-        for window in [settings, little_again, intro, little]
+        run.check(
+            "Keep Little Ardia on top of other windows turns off",
+            rig.set_little_ardia_stays_on_top(false),
+        );
+        let little_normal = rig.open_little_ardia();
+        run.check(
+            "with the setting off, a new Little Ardia opens at the normal level",
+            little_normal
+                .as_deref()
+                .is_some_and(|little| level(little) == NORMAL_LEVEL),
+        );
+        run.check(
+            "Keep Window on Top still floats a Little Ardia opened at the normal level",
+            rig.toggle_keep_on_top()
+                && little_normal
+                    .as_deref()
+                    .is_some_and(|little| rig.settle_until(|| level(little) == FLOATING_LEVEL)),
+        );
+        for window in [settings, little_again, intro, little, little_normal]
             .into_iter()
             .flatten()
         {
