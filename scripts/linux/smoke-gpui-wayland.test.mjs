@@ -503,10 +503,21 @@ test("fake tools that take longer to start than a stage's whole deadline still p
   const procRoot = join(dir, "proc");
   writeFileSync(join(waylandApp(dir, procRoot, { loadsAt: { width: 1280, height: 799 } }), "libwayland-client.so.0"), "so");
   const slow = { slowStartMs: 550 };
-  const res = await runSmoke(waylandOptions(dir, out, procRoot, { stageTimeoutMs: 500, frameTimeoutMs: 500, swaymsg: fakeSwaymsg(dir, { ...slow, mapAfter: 2 }), wtype: fakeWtype(dir, slow), grim: fakeGrim(dir, { ...slow, resizesPage: true }) }));
+  let looks = 0;
+  const stageClock = () => looks++;
+  const res = await runSmoke(waylandOptions(dir, out, procRoot, { stageClock, stageTimeoutMs: 500, frameTimeoutMs: 500, swaymsg: fakeSwaymsg(dir, { ...slow, mapAfter: 2 }), wtype: fakeWtype(dir, slow), grim: fakeGrim(dir, { ...slow, resizesPage: true }) }));
   assert.equal(res.ok, true, res.results.join("\n"));
   assert.equal(readFileSync(join(dir, "swaymsg-tree.log"), "utf8").trim().split("\n").length, 3);
   assert.equal(readFileSync(join(dir, "grim.log"), "utf8").trim().split("\n").filter((line) => line.includes("frame.ppm")).length, 2);
+});
+
+test("a run that has to pass within a short limit gets no clock that counts real time", (t) => {
+  const dir = makeTempDir(t);
+  for (const limit of [{ stageTimeoutMs: 500 }, { frameTimeoutMs: 500 }, { grainTimeoutMs: 500 }]) {
+    assert.throws(() => waylandOptions(dir, dir, dir, limit), /needs a stageClock of its own/);
+    assert.equal(waylandOptions(dir, dir, dir, { ...limit, stageClock: Date.now }).stageClock, Date.now);
+    assert.equal(typeof waylandOptions(dir, dir, dir, { ...limit, mayTimeOut: true }).stageClock, "function");
+  }
 });
 
 test("a page that never draws fails the Wayland smoke and keeps the blank frame", async (t) => {

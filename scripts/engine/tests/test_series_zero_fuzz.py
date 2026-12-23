@@ -18,6 +18,8 @@ from unittest import mock
 
 ENGINE = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ENGINE))
+sys.path.insert(0, str(ENGINE.parent / "lib"))
+from scratch_git import SCRATCH_GIT_CONFIG  # noqa: E402
 import series_base  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("series_zero_fuzz", ENGINE / "series-zero-fuzz.py")
@@ -442,7 +444,7 @@ class Pins(unittest.TestCase):
 def git_patch(directory, *commands):
     repo = os.path.join(directory, "repo")
     os.makedirs(repo, exist_ok=True)
-    env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    env = dict(os.environ, GIT_CONFIG_GLOBAL=SCRATCH_GIT_CONFIG, GIT_CONFIG_NOSYSTEM="1")
     git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"]
     if not os.path.isdir(os.path.join(repo, ".git")):
         subprocess.run(git + ["init", "-q"], cwd=repo, env=env, check=True)
@@ -507,7 +509,7 @@ class GitForms(Fixture):
 class ChangedPatches(unittest.TestCase):
     def test_nested_patch_names_stay_relative_to_the_series(self):
         with tempfile.TemporaryDirectory() as repo:
-            env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+            env = dict(os.environ, GIT_CONFIG_GLOBAL=SCRATCH_GIT_CONFIG, GIT_CONFIG_NOSYSTEM="1")
             git = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
             subprocess.run(git + ["init", "-q"], cwd=repo, env=env, check=True)
             os.makedirs(os.path.join(repo, "engine/patches/nested"))
@@ -676,7 +678,7 @@ class Packer(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             with self.assertRaises(SystemExit):
                 packer.verify_helium(os.path.join(root, "helium"), "0" * 40, "helium_chromium")
-            env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+            env = dict(os.environ, GIT_CONFIG_GLOBAL=SCRATCH_GIT_CONFIG, GIT_CONFIG_NOSYSTEM="1")
             git = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
             subprocess.run(git + ["init", "-q"], cwd=root, env=env, check=True)
             pathlib.Path(root, "a").write_text("a")

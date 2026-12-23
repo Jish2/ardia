@@ -15,7 +15,7 @@ export function fixtureSeed(overrides = {}) {
     selectedFilterLists: ["user-filters", "easylist"],
     assetCacheRegistry: `UOSC_1 ${FIXTURE_KEYS.map((key) => key.slice("cache/".length)).join(" ")}`,
   };
-  for (const key of FIXTURE_KEYS) storage[key] = `selfie ${key}`;
+  for (const key of FIXTURE_KEYS) storage[key] = `selfie ${key} builtFrom`;
   return { env: FIXTURE_ENV, storage: { ...storage, ...overrides } };
 }
 

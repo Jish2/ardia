@@ -376,6 +376,7 @@ test("the Caches workflow drops Blacksmith-only mobile-core prefixes and keeps o
     "mobile-core-gradle-v2-",
     "core-rs-exports-v1-",
     "rust-toolchain-v1-",
+    "pdd-kit-verus-v1-",
     "gradle-phone-",
     "robolectric-android-all-",
     "react-native-artifacts-v1-",
@@ -406,7 +407,7 @@ test("the Caches workflow drops Blacksmith-only mobile-core prefixes and keeps o
     "apt-v2-ubuntu-24.04-aarch64-linux-release-flatpak-",
     "apt-v1-ubuntu-24.04-x86_64-linux-scripts-debs-ostree-", "apt-v1-ubuntu-24.04-x86_64-linux-scripts-debs-flatpak-",
     "windows-cargo-crates-v1-", "update-helper-debs-v1-", "update-verify-Linux-",
-    "core-rs-rustup-v1-macOS-", "frame-symbols-", "node-cache-",
+    "core-rs-rustup-v1-macOS-", "frame-symbols-", "node-cache-", "pdd-kit-verus-v2-Linux-X64-",
   ];
   for (const drop of options.dropPrefixes) {
     for (const keep of options.newestOnly) {

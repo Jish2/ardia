@@ -18,6 +18,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import scratch_git  # noqa: E402, F401
+
 spec = importlib.util.spec_from_file_location("gpui_tests", Path(__file__).with_name("gpui-tests.py"))
 gpui = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gpui)
@@ -423,6 +426,35 @@ class CoverageTest(unittest.TestCase):
             gpui.run_libtest_jobs(jobs, workers=1, race_limit=1, run_job=lambda job: order.append(job.names) or set())
         self.assertEqual(order[:len(outliers)], [[n] for n in sorted(outliers, key=outliers.get, reverse=True)])
         self.assertCountEqual([n for chunk in order[len(outliers):] for n in chunk], ordinary)
+
+    def test_macos_isolates_and_prioritizes_slow_gpui_apple_and_kept_panels_tests(self):
+        hidden = "metal_renderer::tests::a_hidden_window_keeps_exactly_its_current_chrome"
+        kept = "macos::kept_panels::a_save_panel_still_answers_when_its_window_closes"
+        other_probe = "macos::code_range::armed_panels_never_symbolicate_the_main_thread_stack"
+        apple_names = [f"fast_{i}" for i in range(44)] + [hidden]
+        engine_names = [other_probe, kept]
+        standard = [
+            ("gpui_apple", "gpui_apple", ("lib",), Path("gpui_apple"), self.reports),
+            ("ardia-engine", "integration", ("test",), Path("integration"), self.reports),
+        ]
+        listings = {"integration": engine_names, "gpui_apple": apple_names}
+        with patch.object(
+            gpui,
+            "list_libtests",
+            side_effect=lambda exe, _dir, *, ignored=False, **_kw: [] if ignored else listings[exe.name],
+        ):
+            jobs, expected, _ = gpui.macos_libtest_jobs(standard, ["ardia-engine", "gpui_apple"])
+        self.assertEqual(len(expected), len(apple_names) + len(engine_names))
+        by_names = {tuple(job.names): job for job in jobs}
+        self.assertIn((hidden,), by_names)
+        self.assertEqual(by_names[(hidden,)].weight, 1200)
+        self.assertEqual(by_names[(kept,)].weight, 1200)
+        self.assertEqual(by_names[(other_probe,)].weight, 55)
+        self.assertFalse(gpui.can_overlap_attached(by_names[(hidden,)], ("lib",)))
+        queue = gpui.LibtestQueue(1)
+        queue.add(jobs)
+        first_two = {tuple(queue.take().names), tuple(queue.take().names)}
+        self.assertEqual(first_two, {(hidden,), (kept,)})
 
     def test_macos_empty_focus_never_falls_back_to_workspace_tests(self):
         with patch.object(gpui, "build_all_tests", return_value=({}, [])) as build, \

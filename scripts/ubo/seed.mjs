@@ -95,6 +95,7 @@ export function seedProblems(storage, assets, keys) {
   const problems = [];
   if (typeof storage.version !== "string" || !storage.version) problems.push("no version");
   for (const key of keys) if (typeof storage[key] !== "string" || !storage[key]) problems.push(`no ${key}`);
+  if (typeof storage[keys[0]] === "string" && storage[keys[0]] && !storage[keys[0]].includes("builtFrom")) problems.push("the saved engine doesn't name the lists it was built from, so uBlock Origin would ignore it");
   const unregistered = keys.filter((key) => typeof storage[key] === "string" && storage[key] && !(typeof storage.assetCacheRegistry === "string" && storage.assetCacheRegistry.includes(key.slice("cache/".length))));
   if (unregistered.length) problems.push(`the asset cache registry doesn't list ${unregistered.join(", ")}, so uBlock Origin would ignore it`);
   const selected = storage.selectedFilterLists;

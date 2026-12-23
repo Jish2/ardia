@@ -24,7 +24,7 @@ const STORAGE_SOURCE = SELFIE_KEYS.map((key) => `io.toCache('${key.slice("cache/
 
 function storage(overrides = {}) {
   const base = { version: VERSION, selectedFilterLists: ["user-filters", "ublock-filters", "easylist"], "cache/easylist": "raw", "cache/compiled/easylist": "compiled", "cache/compiled/ublock-filters": "compiled", "cache/assets.json": "{}", assetCacheRegistry: `UOSC_1 ${SELFIE_KEYS.map((key) => key.slice("cache/".length)).join(" ")}`, ardiaReloadPending: true };
-  for (const key of SELFIE_KEYS) base[key] = `selfie ${key}`;
+  for (const key of SELFIE_KEYS) base[key] = `selfie ${key} builtFrom`;
   return { ...base, ...overrides };
 }
 
@@ -85,7 +85,7 @@ test("an empty profile in an English locale takes the seed", async () => {
   const { writes } = await runLoader();
   assert.equal(writes.length, 1);
   assert.equal(writes[0].version, VERSION);
-  assert.equal(writes[0][SELFIE_KEYS[0]], `selfie ${SELFIE_KEYS[0]}`);
+  assert.equal(writes[0][SELFIE_KEYS[0]], storage()[SELFIE_KEYS[0]]);
 });
 
 test("the package primes IndexedDB with only the decoded engines and keeps the serialized fallback", async () => {
@@ -151,6 +151,7 @@ test("a seed must hold a saved engine compiled from every default list and no ot
   const validate = (input) => seedProblems(input, ASSETS, SELFIE_KEYS);
   assert.deepEqual(validate(storage()), []);
   assert.deepEqual(validate(storage({ [SELFIE_KEYS[1]]: "" })), [`no ${SELFIE_KEYS[1]}`]);
+  assert.deepEqual(validate(storage({ [SELFIE_KEYS[0]]: "engine" })), ["the saved engine doesn't name the lists it was built from, so uBlock Origin would ignore it"]);
   assert.deepEqual(validate(storage({ selectedFilterLists: ["user-filters", "ublock-filters", "easylist", "DEU-0"], "cache/compiled/DEU-0": "x" })), ["selects lists beyond the defaults: DEU-0"]);
   assert.deepEqual(validate(storage({ selectedFilterLists: ["user-filters", "easylist"] })), ["misses default lists: ublock-filters"]);
   assert.deepEqual(validate(storage({ "cache/compiled/ublock-filters": undefined })), ["never compiled ublock-filters (no packaged copy?)"]);

@@ -5,11 +5,15 @@ import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / 'scripts/lib'))
+import scratch_git  # noqa: E402, F401
+
 MANIFESTS = ('Cargo.toml', 'packages/core-rs/Cargo.toml')
 BINARIES = ('ardia-app-host',)
 

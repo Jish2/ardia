@@ -12,7 +12,7 @@
     { "name": "group-unload", "file": "crates/ardia-state/proofs/unload.rs", "batch": "small" },
     { "name": "state-windows", "packages": ["ardia-state"], "targetDir": "target/kani/state", "targetCache": "state", "jobs": 2, "proofs": ["proofs::saved_frames_land_inside_a_connected_visible_area", "proofs::window_equality_ignores_only_the_command_bar"] },
     { "name": "state", "packages": ["ardia-state"], "targetCache": "state", "jobs": 2 },
-    { "name": "sync-merge", "packages": ["ardia-sync-merge", "ardia-sync-protocol"], "jobs": 2 },
+    { "name": "sync-merge", "packages": ["ardia-sync-merge", "ardia-sync-protocol"], "targetCache": "sync-merge", "jobs": 2 },
     { "name": "sync-adapters", "packages": ["ardia-sync"], "targetCache": "sync-adapters" },
     { "name": "webkit", "packages": ["ardia-webkit"], "targetCache": "webkit" },
     { "name": "profile", "packages": ["ardia-profile"], "jobs": 1 },

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, posix, relative } from "node:path";
@@ -5708,6 +5708,53 @@ test("rust.yml parallelizes checkouts, overlaps fmt with clippy, and narrows cor
 });
 
 
+test("a restored PDD Kit cache starts without a reinstall and a partial one reinstalls", (t) => {
+  const { steps } = YAML.parse(workflow("verus.yml")).jobs["trust-gate"];
+  const install = steps.find((s) => s.name === "Install PDD Kit and its pinned Verus");
+  const cached = steps.find((s) => s.id === "pdd-cache").with.path.trim().split("\n");
+  const dir = mkdtempSync(join(tmpdir(), "verus-pdd-cache-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const home = join(dir, "home");
+  const saved = join(dir, "saved");
+  const downloads = join(dir, "downloads");
+  const installer = join(dir, "install.sh");
+  writeFileSync(installer, [
+    'mkdir -p "$HOME/.local/bin" "$HOME/.pdd-kit/app/bin"',
+    `printf '#!/bin/sh\\nexec sh "%s" "$@"\\n' "$HOME/.pdd-kit/app/bin/pdd-kit.mjs" >"$HOME/.local/bin/pdd-kit"`,
+    'chmod +x "$HOME/.local/bin/pdd-kit"',
+    `cat >"$HOME/.pdd-kit/app/bin/pdd-kit.mjs" <<'APP'`,
+    'case "$*" in',
+    '  --version) echo test ;;',
+    '  "tool verus ready") [ -f "$HOME/.pdd-kit/tools/verus" ] ;;',
+    '  "tool verus install") echo verus >>"$DOWNLOADS"; mkdir -p "$HOME/.pdd-kit/tools" && touch "$HOME/.pdd-kit/tools/verus" ;;',
+    '  *) exit 64 ;;',
+    'esac',
+    'APP',
+    '',
+  ].join("\n"));
+  const stubs = 'rustup() { echo rust-src; }\ncurl() { echo "$*" >>"$DOWNLOADS"; cat "$INSTALLER"; }\n';
+  const start = (paths) => {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(downloads, { force: true });
+    mkdirSync(home);
+    for (const path of paths) {
+      const from = path.replace("~", saved);
+      if (existsSync(from)) cpSync(from, path.replace("~", home), { recursive: true });
+    }
+    const run = spawnSync("bash", ["--norc", "-ec", stubs + install.run], {
+      cwd: dir, encoding: "utf8",
+      env: { ...process.env, HOME: home, RUNNER_TEMP: dir, DOWNLOADS: downloads, INSTALLER: installer, PDD_KIT_VERSION: "test", VERUS_RUST_TOOLCHAIN: "test" },
+    });
+    assert.equal(run.status, 0, `${paths.join(", ")}: ${run.stdout}${run.stderr}`);
+    assert.ok(existsSync(join(home, ".pdd-kit/tools/verus")), `${paths.join(", ")} leaves Verus installed`);
+    return existsSync(downloads);
+  };
+  assert.equal(start([]), true, "an empty cache installs PDD Kit");
+  renameSync(home, saved);
+  assert.equal(start(cached), false, `the cached paths hold everything the pdd-kit launcher runs: ${cached.join(", ")}`);
+  for (const missing of cached) start(cached.filter((path) => path !== missing));
+});
+
 test("Verus and Kani use parallel checkouts and Verus caches tools with blobless sparse checkout", (t) => {
   const kani = YAML.parse(workflow("kani.yml"));
   assert.match(kani.jobs.plan.steps[0].run ?? "", /checkout\.workers 0/);
@@ -5759,6 +5806,7 @@ test("Verus and Kani use parallel checkouts and Verus caches tools with blobless
     assert.ok(restore?.uses?.startsWith("actions/cache/restore@"), `verus restores ${id}`);
     const save = steps.find((s) => s.uses?.startsWith("actions/cache/save@") && s.with?.key === restore.with.key);
     assert.ok(save, `verus saves ${id}`);
+    assert.equal(save.with.path, restore.with.path, `verus saves and restores the same ${id} paths`);
     assert.match(save.if, /github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'/);
   }
   const install = steps.find((s) => s.name === "Install PDD Kit and its pinned Verus");
