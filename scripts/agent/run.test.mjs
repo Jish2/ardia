@@ -1,17 +1,21 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { homedir, hostname, tmpdir } from "node:os";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import "../lib/scratch-git.mjs";
+import { endCiStatusWatchers, scratchFolder } from "../lib/ci-status-watchers.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const canLock = process.platform !== "win32" && spawnSync("bash", ["-c", "command -v lockf || command -v flock"]).status === 0;
-const scratch = realpathSync(mkdtempSync(join(tmpdir(), "agent-run-test-")));
-test.after(() => rmSync(scratch, { recursive: true, force: true }));
+const scratch = scratchFolder("agent-run-test-");
+test.after(async () => {
+  await endCiStatusWatchers(scratch);
+  rmSync(scratch, { recursive: true, force: true });
+});
 
 const repo = join(scratch, "repo");
 const origin = join(scratch, "origin.git");

@@ -29,6 +29,8 @@ mod vault_cloud;
 mod vault_parallel;
 
 #[cfg(test)]
+mod away_cost_tests;
+#[cfg(test)]
 mod crash_tests;
 #[cfg(test)]
 mod growth_invariants;

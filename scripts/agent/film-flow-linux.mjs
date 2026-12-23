@@ -18,6 +18,8 @@ export function recordingStartMs(log) {
   return match ? Math.round(Number(match[1]) * 1000) : null;
 }
 
+export const screenArgs = () => ["-displayfd", "1", "-screen", "0", `${SCREEN.width}x${SCREEN.height}x24`, "-nolisten", "tcp", "-wr"];
+
 const filmedArea = (display) => ["-video_size", `${FILMED.width}x${FILMED.height}`, "-i", `${display}+${FILMED.x},${FILMED.y}`];
 
 export function recorderArgs({ display, videoPath }) {
@@ -121,7 +123,7 @@ export function linuxDeps() {
       const tapDir = env.ARDIA_FRAME_TAP;
       const recording = { children: [], display: null, recorder: null };
       recordings.set(tapDir, recording);
-      const xvfb = spawn("Xvfb", ["-displayfd", "1", "-screen", "0", `${SCREEN.width}x${SCREEN.height}x24`, "-nolisten", "tcp"], { stdio: ["ignore", "pipe", "ignore"] });
+      const xvfb = spawn("Xvfb", screenArgs(), { stdio: ["ignore", "pipe", "ignore"] });
       recording.children.push([xvfb, "SIGTERM"]);
       const display = `:${(await whenPrinted(xvfb, xvfb.stdout, /^\d+\n/, "Xvfb")).trim()}`;
       recording.display = display;

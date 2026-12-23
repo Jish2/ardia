@@ -1,18 +1,22 @@
 import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
+import { endCiStatusWatchers, scratchFolder } from "../lib/ci-status-watchers.mjs";
 
 export const execute = promisify(execFile);
-export const ciStatus = join(dirname(fileURLToPath(import.meta.url)), "ci-status");
+export const scratch = scratchFolder("ci-status-test-");
+test.after(async () => {
+  await endCiStatusWatchers(scratch);
+  rmSync(scratch, { recursive: true, force: true });
+});
+export const ciStatus = join(scratch, "ci-status");
+copyFileSync(join(dirname(fileURLToPath(import.meta.url)), "ci-status"), ciStatus);
 export const code = createHash("sha1").update(readFileSync(ciStatus)).digest("hex").slice(0, 12);
 export const cacheOf = (env) => join(env.AC_CI_CACHE, `example--repo@${code}`);
-export const scratch = mkdtempSync(join(tmpdir(), "ci-status-test-"));
-test.after(() => rmSync(scratch, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
 export const bin = join(scratch, "bin");
 mkdirSync(bin);
 writeFileSync(
@@ -111,7 +115,7 @@ export function fixture(t) {
   };
   const run = (args, extra = {}, cwd = undefined) => spawnSync(ciStatus, args, { env: { ...env, ...extra }, encoding: "utf8", timeout: 60_000, cwd });
   const calls = () => (existsSync(env.FAKE_GH_LOG) ? readFileSync(env.FAKE_GH_LOG, "utf8").split("\n").filter(Boolean) : []);
-  t.after(() => rmSync(env.AC_CI_CACHE, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
+  t.after(() => endCiStatusWatchers(scratch));
   setPrs(pr(7));
   setRuns({ id: 900, name: "Agent check", path: ".github/workflows/agent-check.yml", display_title: "agent-check x", status: "completed", conclusion: "success", event: "workflow_dispatch", head_branch: "main", html_url: "https://example.invalid/runs/900" });
   return { env, dir, setPrs, setPrsIn, setPartialAnswer, setRuns, run, calls };
